@@ -8,6 +8,9 @@ def scan_dump(dmp_path: str):
         data = f.read()
 
     hex_matches = re.findall(b'(?<![0-9a-fA-F])[0-9A-Fa-f]{64}(?![0-9a-fA-F])', data)
+    # UTF-16LE: cadenas de .NET, PowerShell y la API de Windows
+    hex_matches += [m.replace(b'\x00', b'') for m in re.findall(
+        b'(?<![0-9a-fA-F]\x00)(?:[0-9A-Fa-f]\x00){64}(?![0-9a-fA-F]\x00)', data)]
     candidates = [h.decode("ascii") for h in dict.fromkeys(hex_matches) if len(set(h.lower())) > 6]
 
     if not candidates:

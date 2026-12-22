@@ -18,6 +18,7 @@ Cambios respecto a v3.5:
 """
 import os
 import re
+import html
 import sys
 import time
 import queue
@@ -26,6 +27,7 @@ import hashlib
 import zipfile
 import threading
 import subprocess
+import winreg
 from ctypes import wintypes as w
 from datetime import datetime, timezone
 
@@ -41,6 +43,8 @@ DUMP_ON_DETECT = True   # volcado de memoria del proceso raiz
 INCLUDE_READ = False    # True audita lectura (muchos falsos positivos: AV, indexador...)
 MIN_CANARIES = 1        # canarios distintos tocados por un PID antes de actuar
 CANARY_MB = 5
+USER_CANARIES = True    # senuelos tambien en Escritorio/Documentos/Descargas de cada usuario
+POPUP = True            # ventana de aviso al suspender un proceso
 
 CANARY_DIRS = [
     "C:\\",
@@ -49,7 +53,8 @@ CANARY_DIRS = [
     r"C:\Users\Public\Documents",
     r"C:\Users\Public\Downloads",
 ]
-CANARY_BASENAMES = ["!00_reporte_anual_v0.docx", "!00_trampa_control.docx"]
+# "!00_" queda primero en orden alfabetico y "zzz_" al final (por si se recorre al reves).
+CANARY_BASENAMES = ["!00_reporte_anual_v0.docx", "!00_trampa_control.docx", "zzz_respaldo_finanzas.docx"]
 
 CANARY_FILES = [
     os.path.normpath(os.path.join(d, n)) for d in CANARY_DIRS for n in CANARY_BASENAMES
@@ -84,6 +89,7 @@ advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 dbghelp = ctypes.WinDLL("dbghelp", use_last_error=True)
 wevtapi = ctypes.WinDLL("wevtapi", use_last_error=True)
+wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
 
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
@@ -133,6 +139,10 @@ class PROCESSENTRY32W(ctypes.Structure):
         ("dwFlags", w.DWORD),
         ("szExeFile", w.WCHAR * 260),
     ]
+
+
+class WTS_SESSION_INFOW(ctypes.Structure):
+    _fields_ = [("SessionId", w.DWORD), ("pWinStationName", w.LPWSTR), ("State", ctypes.c_int)]
 
 
 EVT_SUBSCRIBE_CALLBACK = ctypes.WINFUNCTYPE(w.DWORD, ctypes.c_int, ctypes.c_void_p, w.HANDLE)
@@ -214,13 +224,27 @@ wevtapi.EvtRender.restype = w.BOOL
 wevtapi.EvtClose.argtypes = [w.HANDLE]
 wevtapi.EvtClose.restype = w.BOOL
 
+# --- wtsapi32
+wtsapi32.WTSEnumerateSessionsW.argtypes = [
+    w.HANDLE, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.POINTER(WTS_SESSION_INFOW)), ctypes.POINTER(w.DWORD)
+]
+wtsapi32.WTSEnumerateSessionsW.restype = w.BOOL
+wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+wtsapi32.WTSFreeMemory.restype = None
+wtsapi32.WTSSendMessageW.argtypes = [
+    w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD, w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL
+]
+wtsapi32.WTSSendMessageW.restype = w.BOOL
+
 # ----------------------------------------------------------------------------
 # Estado y log
 # ----------------------------------------------------------------------------
 LOG_LOCK = threading.Lock()      # solo para log()
 STATE_LOCK = threading.RLock()   # para estructuras de estado
-HANDLED_PIDS = set()
-TOUCHED = {}                     # pid -> set(canarios)
+# Un proceso se identifica por (pid, hora de creacion): Windows reutiliza los PID.
+HANDLED = set()                  # {(pid, creacion)} ya suspendidos o protegidos
+TOUCHED = {}                     # (pid, creacion) -> set(canarios)
+FAIL_COUNT = {}                  # pid -> intentos fallidos (para no inundar el log)
 DUMP_QUEUE = queue.Queue()
 DEVICE_MAP = {}
 
@@ -242,7 +266,7 @@ def log(msg: str):
 
 def run_cmd(args, what: str) -> bool:
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=60)
     except Exception as e:
         log(f"[!] {what}: excepcion {e!r}")
         return False
@@ -250,6 +274,48 @@ def run_cmd(args, what: str) -> bool:
         log(f"[!] {what} fallo (rc={r.returncode}): {(r.stdout or '').strip()} {(r.stderr or '').strip()}")
         return False
     return True
+
+
+# ----------------------------------------------------------------------------
+# Aviso en pantalla
+# ----------------------------------------------------------------------------
+def show_popup(title: str, text: str) -> int:
+    """Muestra una ventana en cada sesion activa y no espera respuesta. Devuelve cuantas mostro.
+
+    WTSSendMessage tambien funciona desde un servicio (sesion 0), a diferencia de MessageBox.
+    """
+    sessions, count, shown = ctypes.POINTER(WTS_SESSION_INFOW)(), w.DWORD(), 0
+    if not wtsapi32.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(sessions), ctypes.byref(count)):
+        log(f"[!] Popup: WTSEnumerateSessions err {ctypes.get_last_error()}")
+        return 0
+    try:
+        for i in range(count.value):
+            if sessions[i].State != 0:          # 0 = WTSActive
+                continue
+            resp = w.DWORD()
+            # MB_ICONWARNING | MB_SYSTEMMODAL | MB_SETFOREGROUND; longitudes en bytes
+            if wtsapi32.WTSSendMessageW(None, sessions[i].SessionId, title, len(title) * 2, text, len(text) * 2,
+                                        0x30 | 0x1000 | 0x10000, 0, ctypes.byref(resp), False):
+                shown += 1
+            else:
+                log(f"[!] Popup: sesion {sessions[i].SessionId} err {ctypes.get_last_error()}")
+    finally:
+        wtsapi32.WTSFreeMemory(sessions)
+    return shown
+
+
+def alert_user(pid: int, path: str, canary: str):
+    try:
+        show_popup(
+            "CanaryDefender - Ransomware detenido",
+            "Se detuvo un posible ransomware.\n\n"
+            f"Programa: {os.path.basename(path) or 'desconocido'} (PID {pid})\n"
+            f"Ruta: {path}\n"
+            f"Archivo senuelo afectado: {canary}\n\n"
+            "El programa quedo suspendido. No lo reanudes y avisa al administrador."
+        )
+    except Exception as e:
+        log(f"[!] Popup: {e!r}")
 
 
 # ----------------------------------------------------------------------------
@@ -368,7 +434,7 @@ foreach ($p in @({ps_paths})) {{
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=120
+            capture_output=True, text=True, errors="replace", timeout=120
         )
     except Exception as e:
         log(f"[!] SACL: excepcion {e!r}")
@@ -383,6 +449,59 @@ foreach ($p in @({ps_paths})) {{
         log(f"[!] SACL: powershell rc={r.returncode} {(r.stderr or '').strip()}")
 
 
+def user_folders() -> list:
+    """Escritorio, Documentos y Descargas de cada usuario local (perfiles S-1-5-21-*).
+
+    Se omiten las carpetas dentro de OneDrive: los senuelos se subirian a la nube y el
+    sincronizador podria ser suspendido por error.
+    """
+    base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+    shell = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    values = {
+        "Desktop": "Desktop",
+        "Personal": "Documents",
+        "{374DE290-123F-4565-9164-39C4925E467B}": "Downloads",
+    }
+    out = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+            sids = [winreg.EnumKey(k, i) for i in range(winreg.QueryInfoKey(k)[0])]
+    except OSError as e:
+        log(f"[!] No se pudieron listar los perfiles: {e!r}")
+        return out
+    for sid in sids:
+        if not sid.startswith("S-1-5-21-") or sid.endswith(".bak"):
+            continue
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base + "\\" + sid) as k:
+                profile = os.path.expandvars(winreg.QueryValueEx(k, "ProfileImagePath")[0])
+        except OSError as e:
+            log(f"[!] Perfil {sid}: {e!r}")
+            continue
+        for value, default in values.items():
+            folder = os.path.join(profile, default)
+            try:    # carpeta movida por el usuario (solo visible si tiene la sesion iniciada)
+                with winreg.OpenKey(winreg.HKEY_USERS, sid + "\\" + shell) as k:
+                    raw = winreg.QueryValueEx(k, value)[0]
+                folder = re.sub("%USERPROFILE%", lambda _: profile, raw, flags=re.I)
+            except OSError:
+                pass
+            if "onedrive" in folder.lower():
+                log(f"[*] Sin senuelos en {folder} (OneDrive)")
+            elif os.path.isdir(folder):
+                out.append(os.path.normpath(folder))
+    return out
+
+
+def add_user_canaries():
+    for d in user_folders():
+        for n in CANARY_BASENAMES:
+            p = os.path.join(d, n)
+            if os.path.abspath(p).lower() not in CANARY_FULL_PATHS:
+                CANARY_FILES.append(p)
+                CANARY_FULL_PATHS.add(os.path.abspath(p).lower())
+
+
 def setup_environment(canary_mb: int):
     os.makedirs(BASE_DIR, exist_ok=True)
     # Los volcados contienen memoria sensible: solo SYSTEM y Administradores.
@@ -391,6 +510,8 @@ def setup_environment(canary_mb: int):
 
     for d in CANARY_DIRS:
         os.makedirs(d, exist_ok=True)
+    if USER_CANARIES:
+        add_user_canaries()
     for cf in CANARY_FILES:
         if not os.path.exists(cf):
             log(f"[*] Generando canario: {cf} ({canary_mb}MB)")
@@ -461,8 +582,29 @@ def is_protected(pid: int, path: str) -> bool:
     return False
 
 
+def pid_create_time(pid: int) -> float:
+    """Hora de creacion del proceso, o 0.0 si no existe o no se puede consultar."""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return 0.0
+    try:
+        return proc_create_time(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def log_failure(pid: int, msg: str):
+    """Registra el primer fallo de un PID y luego uno de cada 50."""
+    with STATE_LOCK:
+        n = FAIL_COUNT[pid] = FAIL_COUNT.get(pid, 0) + 1
+    if n == 1 or n % 50 == 0:
+        log(f"[-] PID {pid} no suspendido (intento {n}): {msg}")
+
+
 def suspend_pid(pid: int, evt_ts: float = 0.0):
     """Un unico OpenProcess. Devuelve (estado, ruta): 'ok' | 'protected' | 'reused' | 'fail'."""
+    if is_protected(pid, ""):                 # System o el propio agente
+        return "protected", "PID reservado"
     h = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
         return "fail", f"OpenProcess err {ctypes.get_last_error()}"
@@ -507,19 +649,33 @@ def get_descendant_pids(root_pid: int):
 
 
 def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
+    created = pid_create_time(pid)
+    if not created and pid > 4:
+        log_failure(pid, f"el proceso ya termino o no es accesible, canario={canary}")
+        return
+    if created and evt_ts and created > evt_ts + 1.0:
+        log_failure(pid, f"PID reutilizado por otro proceso, canario={canary}")
+        return
+
+    key = (pid, created)
     with STATE_LOCK:
-        if pid in HANDLED_PIDS:
+        if key in HANDLED:
             return
-        touched = TOUCHED.setdefault(pid, set())
+        touched = TOUCHED.setdefault(key, set())
         touched.add(canary)
         if len(touched) < MIN_CANARIES:
             return
-        HANDLED_PIDS.add(pid)
+        HANDLED.add(key)          # reserva: evita suspender dos veces el mismo proceso
 
     state, info = suspend_pid(pid, evt_ts)
     latency_ms = (time.time() - evt_ts) * 1000 if evt_ts else -1
+    if state == "protected":
+        log(f"[-] PID {pid} no suspendido: protected ({info}) canario={canary}")
+        return
     if state != "ok":
-        log(f"[-] PID {pid} no suspendido: {state} ({info}) canario={canary}")
+        with STATE_LOCK:
+            HANDLED.discard(key)  # el proximo evento vuelve a intentarlo
+        log_failure(pid, f"{state} ({info}) canario={canary}")
         return
     log(f"[!!!] SUSPENDIDO PID {pid} ({info}) mask={mask_str} canario={canary} "
         f"latencia_evento->suspension={latency_ms:.0f} ms")
@@ -542,20 +698,24 @@ def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
             tree.append(cpid)
             log(f"[!!!] Hijo suspendido PID {cpid} ({cinfo})")
     with STATE_LOCK:
-        HANDLED_PIDS.update(tree)
+        HANDLED.update((p, pid_create_time(p)) for p in tree[1:])
 
     DUMP_QUEUE.put((pid, tree, info))
+    if POPUP:       # en otro hilo: el aviso no debe demorar la siguiente deteccion
+        threading.Thread(target=alert_user, args=(pid, info, canary), daemon=True).start()
 
 
 # ----------------------------------------------------------------------------
 # Volcado / analisis (hilo aparte)
 # ----------------------------------------------------------------------------
 KEY_RE = re.compile(rb'(?<![0-9a-fA-F])[0-9A-Fa-f]{64}(?![0-9a-fA-F])')
+# UTF-16LE (cadenas de .NET, PowerShell y la API de Windows): cada caracter va seguido de 0x00.
+KEY_RE_UTF16 = re.compile(rb'(?<![0-9a-fA-F]\x00)(?:[0-9A-Fa-f]\x00){64}(?![0-9a-fA-F]\x00)')
 
 
 def extract_keys_from_dump(dmp_path: str, pid: int):
-    """Busca cadenas hex ASCII de 64 chars por bloques. Para claves binarias usa aeskeyfind/YARA."""
-    CHUNK, OVERLAP = 64 * 1024 * 1024, 128
+    """Busca cadenas hex de 64 chars (ASCII y UTF-16LE) por bloques. Para claves binarias usa aeskeyfind/YARA."""
+    CHUNK, OVERLAP = 64 * 1024 * 1024, 256   # OVERLAP > 128 bytes (64 chars UTF-16)
     found, tail = {}, b""
     try:
         with open(dmp_path, "rb") as f:
@@ -564,10 +724,11 @@ def extract_keys_from_dump(dmp_path: str, pid: int):
                 if not blk:
                     break
                 data = tail + blk
-                for m in KEY_RE.finditer(data):
-                    s = m.group(0).decode("ascii")
-                    if len(set(s.lower())) > 6:
-                        found.setdefault(s, None)
+                for rx in (KEY_RE, KEY_RE_UTF16):
+                    for m in rx.finditer(data):
+                        s = m.group(0).replace(b"\x00", b"").decode("ascii")
+                        if len(set(s.lower())) > 6:
+                            found.setdefault(s, None)
                 tail = data[-OVERLAP:]
                 if len(found) > 5000:
                     break
@@ -673,7 +834,7 @@ def on_event(action, ctx, hEvent):
         raw_obj = data.get("ObjectName", "")
         if not raw_obj:
             return 0
-        norm = normalize_object_name(raw_obj)
+        norm = normalize_object_name(html.unescape(raw_obj))
         if norm not in CANARY_FULL_PATHS:
             return 0
         mask_str = data.get("AccessMask", "0x0")
@@ -700,6 +861,10 @@ def main():
         sys.exit(1)
 
     os.makedirs(BASE_DIR, exist_ok=True)
+    if "--probar-alerta" in sys.argv:       # muestra el popup de ejemplo y termina
+        n = show_popup("CanaryDefender - Prueba", "Esta es una prueba del aviso. No se detecto ninguna amenaza.")
+        print(f"Avisos mostrados: {n}")
+        return
     enable_privilege("SeDebugPrivilege")
     enable_privilege("SeSecurityPrivilege")
     kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), HIGH_PRIORITY_CLASS)

@@ -1,0 +1,66 @@
+"""Pruebas que ejecuta GitHub Actions en Windows. No inicia el agente ni suspende procesos.
+
+Uso: python test_windows.py <comando del restaurador...>
+"""
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+SEED = hashlib.sha256(b"semilla de prueba").hexdigest()
+WRONG = hashlib.sha256(b"otra semilla").hexdigest()
+DOCX = b"PK\x03\x04" + b"contenido de prueba " * 500
+
+
+def make_ecc(path: str, content: bytes):
+    key, iv = hashlib.sha256(bytes.fromhex(SEED)).digest(), os.urandom(16)
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    padded = content + b"\0" * (-len(content) % 16)
+    with open(path + ".ecc", "wb") as f:
+        f.write(iv + struct.pack("<I", len(content)) + enc.update(padded) + enc.finalize())
+
+
+def read(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def run(cmd, *args) -> int:
+    r = subprocess.run([*cmd, *args], capture_output=True, text=True, errors="replace", timeout=120)
+    print(r.stdout, r.stderr)
+    return r.returncode
+
+
+def main(cmd):
+    with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as k:
+        doc = os.path.join(t, "!00_trampa_control.docx")
+        make_ecc(doc, DOCX)
+        with open(doc, "wb") as f:
+            f.write(b"COPIA PREVIA")
+
+        assert run(cmd, WRONG, t) == 2, "la clave incorrecta debio rechazarse"
+        assert len(os.listdir(t)) == 2 and read(doc) == b"COPIA PREVIA", "se modifico la carpeta"
+
+        keys = os.path.join(k, "Recovered_Keys_PID_1.txt")
+        with open(keys, "w", encoding="utf-8") as f:
+            f.write(f"SeedHex64: {WRONG}\n---\nSeedHex64: {SEED}\n---\n")
+        assert run(cmd, keys, t) == 0, "no encontro la clave correcta"
+        assert read(os.path.join(t, "!00_trampa_control.restaurado.docx")) == DOCX, "contenido distinto"
+        assert read(doc) == b"COPIA PREVIA", "sobrescribio un archivo existente"
+    print("[+] Restaurador: OK")
+
+    if sys.platform == "win32":
+        import proyecto_canario as agent    # carga las DLL y sus firmas; main() no se ejecuta
+        agent.build_device_map()
+        assert agent.DEVICE_MAP, "no se pudo mapear ninguna unidad"
+        assert agent.pid_create_time(os.getpid()) > 0, "no se pudo leer la hora de creacion"
+        print("[+] Carpetas de usuario:", agent.user_folders())
+        print("[+] Agente: carga OK")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
