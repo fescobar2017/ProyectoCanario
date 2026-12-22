@@ -1,85 +1,156 @@
-# ProyectoCanario — Detección, Contención y Recuperación Forense ante Ransomware en Windows
+# CanaryDefender
 
-Proyecto de Título orientado a la detección temprana de actividad de cifrado/manipulación maliciosa de archivos en entornos **Windows** mediante archivos señuelo (*canary files*), auditoría **SACL** y suscripción de eventos (`Event ID 4663`), contención mediante suspensión de procesos (`NtSuspendProcess`), volcado completo de memoria (`MiniDumpWriteDump`), extracción de claves candidatas y descifrado mediante `DecryptorSuite`.
+[![Compilar ejecutables](https://github.com/fescobar2017/ProyectoCanario/actions/workflows/build.yml/badge.svg)](https://github.com/fescobar2017/ProyectoCanario/actions/workflows/build.yml)
 
-> **Aviso de uso académico y laboratorio:** Este proyecto está diseñado exclusivamente para fines académicos, investigación y pruebas controladas en máquinas virtuales aisladas con *snapshot* previo.
+**Prototipo de agente de seguridad para la detección y contención de ransomware mediante archivos señuelo en Windows.**
 
----
+Proyecto de título de Francisco Escobar Roa.
 
-## Arquitectura y Componentes
+> **Solo para laboratorio.** Úsalo con fines académicos, en una máquina virtual aislada y con un *snapshot* previo. No lo ejecutes en equipos de producción.
 
-El sistema se compone de los siguientes módulos y archivos clave:
+## Qué hace
 
-1. **Agente / Servicio de Monitoreo (`CanaryDefenderService` / `CanaryDefender v4.0`):**
-   * Prepara el directorio base (`C:\CanaryDefender`) restringiendo permisos con `icacls` (`SYSTEM` y `Administradores`).
-   * Despliega archivos canario legibles (`.docx` de 5 MB) en rutas críticas (`C:\`, `C:\Users\Public\Documents\Finanzas`, `Desktop`, `Documents`, `Downloads`).
-   * Habilita la auditoría de sistema de archivos por GUID (`{0CCE921D-69AE-11D9-BED3-505054503030}`) y configura reglas **SACL** (`Success`) mediante `Set-Acl` sobre los archivos canario.
-   * Se suscribe a eventos futuros de seguridad (`Event ID 4663`) vía `EvtSubscribe` y normaliza rutas de dispositivo (`\Device\HarddiskVolumeN\...`) a letras de unidad.
-   * Valida máscaras de acceso (`WriteData`, `AppendData`, `Delete`, `ChangePermissions` y opcionalmente `ReadData`), excluye procesos protegidos en rutas confiables y previene falsos positivos por reutilización de PID verificando `GetProcessTimes`.
-   * Suspende el proceso raíz y sus descendientes en paralelo (`NtSuspendProcess`), encola el análisis en un hilo trabajador (`dump_worker`), genera volcados completos de memoria (`Dump_PID_<pid>_<timestamp>.dmp`) con `MiniDumpWriteDump` y busca cadenas hexadecimales candidatas de 64 caracteres por bloques (`Recovered_Keys_PID_<pid>.txt`).
-   * Mantiene `AUTO_KILL = False` y `HARDEN = False` por defecto para operar de forma segura en entornos de prueba.
+1. **Detecta:** coloca archivos señuelo y vigila quién los modifica o borra.
+2. **Contiene:** suspende el proceso sospechoso y sus procesos hijos, y muestra una alerta en pantalla.
+3. **Recopila evidencias:** guarda un volcado de la memoria del proceso.
+4. **Analiza:** busca en el volcado posibles claves de cifrado.
+5. **Recupera, de forma experimental:** comprueba cada clave y, si una es correcta, restaura los archivos.
 
-2. **Utilidad de Recuperación y Descifrado (`DecryptorSuite`):**
-   * Permite escanear volcados de memoria (`.dmp`) o archivos de claves (`.txt`) para listar semillas/claves candidatas de 64 caracteres hexadecimales junto con su hash `SHA-256`.
-   * Facilita la selección de candidatas y la restauración de archivos cifrados `.ecc` en directorios de prueba mediante `BCrypt` (`AES-256-CBC`).
+El proceso se suspende en vez de terminarse porque, al terminarlo, se pierde su memoria y, con ella, la posible clave.
 
-3. **Empaquetado e Instalador (`Proyecto_de_Titulo.iss` + Inno Setup 7.1.1):**
-   * Compila los ejecutables generados con PyInstaller (incluyendo `--hidden-import win32timezone` cuando aplique) en un instalador (`Proyecto_de_Titulo_Setup.exe`).
-   * Copia los binarios al directorio de instalación, crea accesos directos, registra e inicia el servicio en la instalación (`[Run]`) y lo detiene/elimina en la desinstalación (`[UninstallRun]`).
+> **Detener no siempre significa recuperar.** La restauración solo es posible si el ransomware usa **una misma clave para todos los archivos** y esa clave aparece en el volcado. Si usa una clave distinta por archivo, como hacen muchas familias actuales, CanaryDefender **solo lo detiene**: evita que siga cifrando, pero no restaura lo que ya cifró. En ese caso se necesita un respaldo.
 
----
+## Planificación
 
-## Requisitos del Entorno de Pruebas
+![Carta Gantt de CanaryDefender](Carta_Gantt_CanaryDefender.png)
 
-* **Sistema operativo:** Windows 10 / Windows 11 o Windows Server en máquina virtual (con *snapshot* previo).
-* **Privilegios:** Ejecución como **Administrador** (requerido para `SeDebugPrivilege`, `SeSecurityPrivilege`, `EvtSubscribe` sobre `Security`, `MiniDumpWriteDump` y gestión de servicios).
-* **Herramientas de compilación/empaquetado (si se compila desde fuente):**
-  * Python 3.x con dependencias (`pywin32`, `pyinstaller`, etc., según corresponda).
-  * **PyInstaller** para generar los ejecutables en `dist\`.
-  * **Inno Setup 7.1.1** para compilar `Proyecto_de_Titulo.iss` hacia `installer_output\Proyecto_de_Titulo_Setup.exe`.
+Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 
----
+## Contenido del repositorio
 
-## Flujo de Compilación, Instalación y Validación
+| Archivo | Función | Ejecutable |
+|---|---|---|
+| `proyecto_canario.py` | Agente: señuelos, detección, suspensión, alerta, volcado y búsqueda de claves | `CanaryDefender.exe` |
+| `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | `BuscarClaves.exe` |
+| `canary_scripts_restore_all_ecc.py` | Comprueba las claves y restaura archivos `.ecc` | `RestaurarECC.exe` |
+| `test_windows.py` | Pruebas automáticas | |
+| `.github/workflows/build.yml` | Compilación y pruebas en GitHub Actions | |
+| `CARTA_GANTT.md` | Planificación y evolución del proyecto | |
 
-### 1. Compilar binarios (PyInstaller)
-Genera los ejecutables en la carpeta `dist\` asegurándote de incluir los imports ocultos necesarios (como `win32timezone` en el servicio).
+## Requisitos
 
-### 2. Compilar instalador (Inno Setup 7.1.1)
-Abre `Proyecto_de_Titulo.iss` en Inno Setup Compiler o ejecuta `ISCC.exe` desde PowerShell para obtener `installer_output\Proyecto_de_Titulo_Setup.exe`.
+- Windows 10, Windows 11 o Windows Server en una máquina virtual con *snapshot*.
+- Permisos de administrador para ejecutar el agente.
+- Python 3.12 solo si se ejecuta desde el código fuente. No necesita paquetes adicionales.
 
-### 3. Instalar y verificar el servicio en la VM
-Ejecuta `Proyecto_de_Titulo_Setup.exe` como Administrador sobre un *snapshot* limpio de la VM y verifica:
+## Descarga
+
+1. Entra a la pestaña **Actions** y abre la ejecución más reciente en verde.
+2. En **Artifacts**, descarga **ProyectoCanario-exe** (requiere iniciar sesión en GitHub).
+3. Descomprime el archivo. `SHA256SUMS.txt` permite comprobar la integridad de los ejecutables.
+
+Los ejecutables no están firmados, por lo que Windows Defender o SmartScreen pueden advertir sobre ellos.
+
+## Uso
+
+Abre PowerShell como administrador en la carpeta de los ejecutables.
+
+### 1. Probar la alerta
 
 ```powershell
-Get-Service CanaryDefenderService
-Get-Content -Path "C:\CanaryDefender\edr_audit.log" -Wait -Tail 30
+.\CanaryDefender.exe --probar-alerta
 ```
 
-### 4. Probar detección, volcado y recuperación
-1. Ejecuta un simulador controlado en la VM que acceda/modifique uno de los archivos señuelo.
-2. Observa en `edr_audit.log` la suspensión del proceso raíz y su árbol, la generación de `Dump_PID_<pid>_<timestamp>.dmp` y las candidatas guardadas en `Recovered_Keys_PID_<pid>.txt`.
-3. Abre `DecryptorSuite.exe`, carga el `.dmp` o el `.txt` de claves candidatas, selecciona la carpeta de prueba con archivos `.ecc` y ejecuta el descifrado.
+### 2. Iniciar el agente
 
----
-
-## Estructura Sugerida del Repositorio
-
-```text
-ProyectoCanario/
-├── README.md
-├── .gitignore
-├── Proyecto_de_Titulo.iss
-├── canary_defender_service.py   # / script principal del agente/servicio
-└── decryptor_suite.py           # utilidad de escaneo y descifrado
+```powershell
+.\CanaryDefender.exe
 ```
 
-*(Los directorios `build/`, `dist/`, `installer_output/`, entornos virtuales y artefactos de ejecución como `*.dmp`, `*.log`, `*.ecc` y `Recovered_Keys_*.txt` deben mantenerse excluidos mediante `.gitignore`.)*
+Estará listo cuando muestre `CanaryDefender v4.0 ACTIVO`. Se detiene con **Ctrl + C**.
 
----
+### 3. Probar la detección
 
-## Consideraciones de Seguridad
+En **otra** ventana de PowerShell, modifica un señuelo:
 
-* **Snapshots obligatorios:** No ejecutes pruebas de suspensión de procesos, volcados de memoria ni flags de endurecimiento (`HARDEN = True`) en equipos de producción o sin respaldo previo.
-* **Cuidado con `HARDEN`:** Activar `ProcessBreakOnTermination` puede provocar un error crítico del sistema (*BSOD*) si el proceso termina abruptamente.
-* **Resguardo de evidencias:** Los volcados de memoria y archivos de claves candidatas contienen información sensible; `C:\CanaryDefender` se restringe a `SYSTEM` y `Administradores`, pero no deben subirse artefactos reales al repositorio.
+```powershell
+Add-Content "C:\Users\Public\Documents\!00_trampa_control.docx" "prueba"
+```
+
+Esa ventana debería quedar suspendida y debería aparecer la alerta. El agente muestra el comando para cerrar el proceso.
+
+### 4. Restaurar archivos de prueba
+
+Reemplaza `1234` por el PID que indicó el agente:
+
+```powershell
+.\RestaurarECC.exe C:\CanaryDefender\Recovered_Keys_PID_1234.txt C:\carpeta_prueba
+```
+
+También acepta una sola clave de 64 caracteres hexadecimales en lugar del archivo. El programa:
+
+- prueba las claves con un archivo de formato conocido, como los señuelos `.docx`;
+- no escribe nada si ninguna es correcta;
+- no sobrescribe archivos existentes ni borra los `.ecc`.
+
+### 5. Analizar un volcado por separado
+
+```powershell
+.\BuscarClaves.exe C:\CanaryDefender\Dump_PID_1234_1700000000.dmp
+```
+
+## Cómo funciona
+
+| Etapa | Implementación |
+|---|---|
+| Señuelos | Tres `.docx` de 5 MB por carpeta, en `C:\`, carpetas públicas y Escritorio, Documentos y Descargas de cada usuario. Se omiten las carpetas de OneDrive |
+| Auditoría | Reglas SACL sobre cada señuelo |
+| Detección | Suscripción al evento de seguridad 4663 con `EvtSubscribe` |
+| Identificación | PID y hora de creación del proceso, para no confundir un PID reutilizado |
+| Contención | `NtSuspendProcess` sobre el proceso y sus descendientes |
+| Alerta | `WTSSendMessage` en cada sesión activa |
+| Evidencia | `MiniDumpWriteDump` con la memoria completa |
+| Búsqueda de claves | Cadenas de 64 caracteres hexadecimales en ASCII y UTF-16 |
+| Restauración | AES-256-CBC con BCrypt. La clave es el SHA-256 de la semilla encontrada |
+
+Los resultados se guardan en `C:\CanaryDefender`, con acceso solo para `SYSTEM` y Administradores:
+
+- `edr_audit.log`: registro de actividad;
+- `Dump_PID_<pid>_<fecha>.dmp`: volcado de memoria;
+- `Recovered_Keys_PID_<pid>.txt`: claves candidatas.
+
+## Configuración
+
+Se cambia al inicio de `proyecto_canario.py`:
+
+| Opción | Valor inicial | Efecto |
+|---|---|---|
+| `AUTO_KILL` | `False` | Termina el proceso después del volcado |
+| `HARDEN` | `False` | Protege al agente. **Si se cierra de forma abrupta, provoca una pantalla azul** |
+| `DUMP_ON_DETECT` | `True` | Guarda el volcado de memoria |
+| `INCLUDE_READ` | `False` | También reacciona a lecturas. Aumenta los falsos positivos |
+| `MIN_CANARIES` | `1` | Señuelos distintos que debe tocar un proceso antes de actuar |
+| `CANARY_MB` | `5` | Tamaño de cada señuelo |
+| `USER_CANARIES` | `True` | Coloca señuelos en las carpetas de cada usuario |
+| `POPUP` | `True` | Muestra la alerta en pantalla |
+
+## Compilación y pruebas automáticas
+
+GitHub Actions compila los ejecutables en Windows cada vez que cambia un `.py`. Antes de publicarlos comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue.
+
+La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se validan en la máquina virtual.
+
+## Limitaciones
+
+- No restaura archivos cifrados con una clave distinta para cada uno. En ese caso solo contiene el ataque.
+- No encuentra claves guardadas en bytes crudos, algo habitual en ransomware real.
+- La restauración solo funciona con el formato `.ecc` usado en el laboratorio.
+- La detección ocurre cuando se toca un señuelo, por lo que pueden cifrarse archivos antes.
+- Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
+- Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.
+- Los usuarios creados después de iniciar el agente no tienen señuelos hasta que se reinicie.
+- El agente se ejecuta como programa de consola. El repositorio no incluye una versión como servicio de Windows ni un instalador.
+
+## Seguridad de las evidencias
+
+Los volcados y las claves candidatas pueden contener información sensible. No los subas al repositorio.
