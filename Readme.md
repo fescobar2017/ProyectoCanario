@@ -30,9 +30,9 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 
 | Archivo | Función | Ejecutable |
 |---|---|---|
-| `proyecto_canario.py` | Programa principal: menú, agente, búsqueda de claves y descifrado | **`CanaryDefender.exe`** (incluye todo) |
-| `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | `BuscarClaves.exe` |
-| `canary_scripts_restore_all_ecc.py` | Programa manual: prueba las claves encontradas y restaura archivos `.ecc` | `RestaurarECC.exe` |
+| `proyecto_canario.py` | Programa principal: ventana, agente, búsqueda de claves y descifrado | **`CanaryDefender.exe`** (incluye todo) |
+| `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | Solo desde el código fuente; la ventana incluye esta función |
+| `canary_scripts_restore_all_ecc.py` | Prueba las claves encontradas y restaura archivos `.ecc` | Incluido en `CanaryDefender.exe` |
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
 | `CARTA_GANTT.md` | Planificación y evolución del proyecto | |
@@ -47,79 +47,44 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 
 En la máquina virtual, descarga [CanaryDefender.exe](https://github.com/fescobar2017/ProyectoCanario/releases/latest/download/CanaryDefender.exe). Es un solo archivo, no se instala y no requiere iniciar sesión en GitHub.
 
-En cada [Release](https://github.com/fescobar2017/ProyectoCanario/releases) están también:
+En cada [Release](https://github.com/fescobar2017/ProyectoCanario/releases) está también `SHA256SUMS.txt`, para comprobar la integridad.
 
-- `RestaurarECC.exe`: programa manual para probar las claves encontradas y descifrar;
-- `BuscarClaves.exe`: búsqueda de claves en un volcado, por comandos;
-- `SHA256SUMS.txt`: para comprobar la integridad.
-
-Los ejecutables no están firmados, por lo que Windows Defender o SmartScreen pueden advertir sobre ellos.
+El ejecutable no está firmado, por lo que Windows Defender o SmartScreen pueden advertir sobre él.
 
 ## Uso
 
-Abre `CanaryDefender.exe`, acepta los permisos de administrador y elige una opción:
+Abre `CanaryDefender.exe` y acepta los permisos de administrador. Todo se maneja desde la ventana.
 
-| Opción | Función |
-|---|---|
-| 1 | Iniciar la protección |
-| 2 | Probar las claves encontradas y descifrar archivos `.ecc` |
-| 3 | Buscar claves en un volcado `.dmp` |
-| 4 | Probar la alerta |
+### Protección
 
-También se puede usar por comandos, desde PowerShell como administrador en la carpeta del ejecutable.
-
-### 1. Probar la alerta
-
-```powershell
-.\CanaryDefender.exe --probar-alerta
-```
-
-### 2. Iniciar el agente
-
-```powershell
-.\CanaryDefender.exe --proteger
-```
-
-Estará listo cuando muestre `CanaryDefender v4.0 ACTIVO`. Se detiene con **Ctrl + C**.
-
-### 3. Probar la detección
-
-En **otra** ventana de PowerShell, modifica un señuelo:
+1. Haz clic en **Probar alerta** para comprobar que se muestren los avisos.
+2. Haz clic en **Iniciar protección** y espera a que diga **Protección activa**.
+3. Para probar la detección, modifica un señuelo desde PowerShell:
 
 ```powershell
 Add-Content "C:\Users\Public\Documents\!00_trampa_control.docx" "prueba"
 ```
 
-Esa ventana debería quedar suspendida y debería aparecer la alerta. El agente muestra el comando para cerrar el proceso.
+Esa ventana de PowerShell debería quedar suspendida y aparecer en **Programas detenidos**. Cuando termine el análisis de su memoria, puedes cerrarla con **Terminar programa**.
 
-### 4. Restaurar archivos de prueba
+### Descifrar archivos
 
-Abre `RestaurarECC.exe` con doble clic, o elige la opción 2 del menú de `CanaryDefender.exe`:
-
-1. Presiona Enter para elegir el archivo de claves, o pega una clave de 64 caracteres.
+1. En **Programas detenidos**, haz clic en **Usar sus claves**, o abre la pestaña **Descifrar archivos** y elige un archivo de claves. También puedes pegar una clave de 64 caracteres o buscar claves en un volcado `.dmp`.
 2. Elige la carpeta con los `.ecc`.
-3. El programa prueba cada clave y muestra cuál sirve.
-4. Confirma con `s` para descifrar.
+3. Haz clic en **Probar claves**. La tabla muestra cuál sirve; esta prueba no escribe nada.
+4. Si hay una clave correcta, haz clic en **Descifrar archivos**.
 
-Se puede usar mientras el agente sigue activo.
+El programa comprueba las claves con un archivo de formato conocido, como los señuelos `.docx`. No sobrescribe archivos existentes ni borra los `.ecc`.
 
-Por comandos, reemplaza `1234` por el PID que indicó el agente:
+### Por comandos (opcional)
 
 ```powershell
+.\CanaryDefender.exe --proteger
+.\CanaryDefender.exe --probar-alerta
 .\CanaryDefender.exe --descifrar C:\CanaryDefender\Recovered_Keys_PID_1234.txt C:\carpeta_prueba
 ```
 
-También acepta una sola clave de 64 caracteres hexadecimales en lugar del archivo. El programa:
-
-- prueba las claves con un archivo de formato conocido, como los señuelos `.docx`;
-- no escribe nada si ninguna es correcta;
-- no sobrescribe archivos existentes ni borra los `.ecc`.
-
-### 5. Analizar un volcado por separado
-
-```powershell
-.\BuscarClaves.exe C:\CanaryDefender\Dump_PID_1234_1700000000.dmp
-```
+`--proteger` abre la ventana e inicia la protección de inmediato.
 
 ## Cómo funciona
 
@@ -158,7 +123,7 @@ Se cambia al inicio de `proyecto_canario.py`:
 
 ## Compilación y pruebas automáticas
 
-GitHub Actions compila los ejecutables en Windows cada vez que cambia un `.py`. Los cambios en `main` se publican como un Release nuevo si pasan todas las pruebas. Antes de publicarlos comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue y que `CanaryDefender.exe` descifre por sí solo.
+GitHub Actions compila `CanaryDefender.exe` en Windows cada vez que cambia un `.py`. Los cambios en `main` se publican como un Release nuevo si pasan todas las pruebas. Antes de publicarlo comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue y que `CanaryDefender.exe` descifre por sí solo.
 
 La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se validan en la máquina virtual.
 
@@ -171,7 +136,7 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 - Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
 - Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.
 - Los usuarios creados después de iniciar el agente no tienen señuelos hasta que se reinicie.
-- El agente se ejecuta como programa de consola. El repositorio no incluye una versión como servicio de Windows ni un instalador.
+- El agente solo funciona mientras la ventana está abierta. El repositorio no incluye una versión como servicio de Windows ni un instalador.
 
 ## Seguridad de las evidencias
 

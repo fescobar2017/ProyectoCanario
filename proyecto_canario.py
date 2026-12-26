@@ -112,6 +112,7 @@ EvtSubscribeActionDeliver = 1
 EvtRenderEventXml = 1
 ERROR_INSUFFICIENT_BUFFER = 122
 ProcessBreakOnTermination = 29
+NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW: los comandos auxiliares no abren consola
 
 AUDIT_GUID_FILE_SYSTEM = "{0CCE921D-69AE-11D9-BED3-505054503030}"
 
@@ -248,6 +249,7 @@ HANDLED = set()                  # {(pid, creacion)} ya suspendidos o protegidos
 TOUCHED = {}                     # (pid, creacion) -> set(canarios)
 FAIL_COUNT = {}                  # pid -> intentos fallidos (para no inundar el log)
 DUMP_QUEUE = queue.Queue()
+UI_EVENTS = queue.Queue()        # avisos para la ventana: (tipo, datos...)
 DEVICE_MAP = {}
 
 RE_DATA = re.compile(r"<Data Name=(?:'([^']+)'|\"([^\"]+)\")>([^<]*)</Data>")
@@ -268,7 +270,8 @@ def log(msg: str):
 
 def run_cmd(args, what: str) -> bool:
     try:
-        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=60)
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW, timeout=60)
     except Exception as e:
         log(f"[!] {what}: excepcion {e!r}")
         return False
@@ -436,7 +439,8 @@ foreach ($p in @({ps_paths})) {{
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, errors="replace", timeout=120
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW, timeout=120
         )
     except Exception as e:
         log(f"[!] SACL: excepcion {e!r}")
@@ -702,6 +706,7 @@ def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
     with STATE_LOCK:
         HANDLED.update((p, pid_create_time(p)) for p in tree[1:])
 
+    UI_EVENTS.put(("amenaza", pid, info, [(p, pid_create_time(p)) for p in tree]))
     DUMP_QUEUE.put((pid, tree, info))
     if POPUP:       # en otro hilo: el aviso no debe demorar la siguiente deteccion
         threading.Thread(target=alert_user, args=(pid, info, canary), daemon=True).start()
@@ -715,8 +720,11 @@ KEY_RE = re.compile(rb'(?<![0-9a-fA-F])[0-9A-Fa-f]{64}(?![0-9a-fA-F])')
 KEY_RE_UTF16 = re.compile(rb'(?<![0-9a-fA-F]\x00)(?:[0-9A-Fa-f]\x00){64}(?![0-9a-fA-F]\x00)')
 
 
-def extract_keys_from_dump(dmp_path: str, pid: int):
-    """Busca cadenas hex de 64 chars (ASCII y UTF-16LE) por bloques. Para claves binarias usa aeskeyfind/YARA."""
+def extract_keys_from_dump(dmp_path: str, pid: int) -> str:
+    """Busca cadenas hex de 64 chars (ASCII y UTF-16LE) por bloques. Para claves binarias usa aeskeyfind/YARA.
+
+    Devuelve la ruta del archivo de claves, o "" si no encontro ninguna.
+    """
     CHUNK, OVERLAP = 64 * 1024 * 1024, 256   # OVERLAP > 128 bytes (64 chars UTF-16)
     found, tail = {}, b""
     try:
@@ -736,15 +744,16 @@ def extract_keys_from_dump(dmp_path: str, pid: int):
                     break
     except OSError as e:
         log(f"[!] Error analizando dump: {e!r}")
-        return
+        return ""
     if not found:
         log("[-] EXTRACTOR: sin cadenas hex de 64 chars (normal si la clave esta en bytes crudos).")
-        return
+        return ""
     out_txt = os.path.join(BASE_DIR, f"Recovered_Keys_PID_{pid}.txt")
     with open(out_txt, "w", encoding="utf-8") as out:
         for c in found:
             out.write(f"SeedHex64: {c}\nSHA256: {hashlib.sha256(bytes.fromhex(c)).hexdigest()}\n---\n")
     log(f"[+] EXTRACTOR: {len(found)} candidata(s) en {out_txt}")
+    return out_txt
 
 
 def dump_process(pid: int) -> str:
@@ -774,11 +783,12 @@ def dump_process(pid: int) -> str:
 def dump_worker():
     while True:
         root_pid, tree, path = DUMP_QUEUE.get()
+        keys = ""
         try:
             if DUMP_ON_DETECT:
                 dmp = dump_process(root_pid)
                 if dmp:
-                    extract_keys_from_dump(dmp, root_pid)
+                    keys = extract_keys_from_dump(dmp, root_pid)
             if AUTO_KILL:
                 for p in tree:
                     h = kernel32.OpenProcess(PROCESS_TERMINATE, False, p)
@@ -792,6 +802,7 @@ def dump_worker():
         except Exception as e:
             log(f"[!] dump_worker: {e!r}")
         finally:
+            UI_EVENTS.put(("analizado", root_pid, keys))
             DUMP_QUEUE.task_done()
 
 
@@ -857,7 +868,13 @@ _CALLBACK = EVT_SUBSCRIBE_CALLBACK(on_event)   # referencia global: evita que el
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def run_agent():
+def start_dump_worker():
+    if not any(t.name == "volcado" for t in threading.enumerate()):
+        threading.Thread(target=dump_worker, name="volcado", daemon=True).start()
+
+
+def run_agent(stop: threading.Event):
+    """Vigila los senuelos hasta que se active stop. La ventana lo ejecuta en un hilo."""
     os.makedirs(BASE_DIR, exist_ok=True)
     enable_privilege("SeDebugPrivilege")
     enable_privilege("SeSecurityPrivilege")
@@ -865,7 +882,7 @@ def run_agent():
     build_device_map()
     setup_environment(CANARY_MB)
 
-    threading.Thread(target=dump_worker, daemon=True).start()
+    start_dump_worker()
 
     hSub = wevtapi.EvtSubscribe(
         None, None, "Security", "*[System[(EventID=4663)]]",
@@ -874,7 +891,7 @@ def run_agent():
     if not hSub:
         log(f"[!] EvtSubscribe fallo (err {ctypes.get_last_error()}). "
             f"Necesita SeSecurityPrivilege / ejecutar como admin.")
-        sys.exit(2)
+        return
 
     log("=== CanaryDefender v4.0 ACTIVO ===")
     log(f"[*] PID {os.getpid()} | canarios: {len(CANARY_FILES)} | AUTO_KILL={AUTO_KILL} "
@@ -885,11 +902,9 @@ def run_agent():
             log("[!] Proceso critico ACTIVADO (si el agente muere => BSOD).")
         harden_process_dacl_extreme()
 
+    UI_EVENTS.put(("activo",))
     try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
+        stop.wait()
     finally:
         if HARDEN:
             set_critical_process(False)   # evita BSOD al salir limpiamente
@@ -897,71 +912,470 @@ def run_agent():
         log("[*] Agente detenido.")
 
 
+def terminate_tree(tree) -> int:
+    """Termina procesos suspendidos. Comprueba la hora de creacion para no cerrar un PID reutilizado."""
+    done = 0
+    for pid, created in tree:
+        if not created or pid_create_time(pid) != created:
+            continue
+        h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if not h:
+            log(f"[!] No se pudo abrir PID {pid}: err {ctypes.get_last_error()}")
+            continue
+        try:
+            if kernel32.TerminateProcess(h, 1):
+                done += 1
+                log(f"[+] PID {pid} terminado.")
+            else:
+                log(f"[!] No se pudo terminar PID {pid}: err {ctypes.get_last_error()}")
+        finally:
+            kernel32.CloseHandle(h)
+    return done
+
+
 # ----------------------------------------------------------------------------
-# Menu: todas las funciones en un solo ejecutable
+# Ventana: proteccion y descifrado en un solo programa
 # ----------------------------------------------------------------------------
+class UiStream:
+    """Reemplaza stdout: envia el texto a la ventana, separado por el hilo que lo escribe."""
+
+    def write(self, text: str) -> int:
+        target = "descifrado" if threading.current_thread().name == "descifrado" else "registro"
+        UI_EVENTS.put(("texto", target, text))
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def newest_key_file() -> str:
+    try:
+        files = [os.path.join(BASE_DIR, n) for n in os.listdir(BASE_DIR)
+                 if re.fullmatch(r"Recovered_Keys_PID_\d+\.txt", n)]
+    except OSError:
+        return ""
+    return max(files, key=os.path.getmtime, default="")
+
+
+def run_window(autostart: bool = False):
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    BG, CARD, INK, MUTED, LINE = "#F3F5F7", "#FFFFFF", "#17202B", "#5B6775", "#D8DEE5"
+    DARK, GREEN, RED, AMBER, BLUE = "#16263A", "#1B7F4F", "#B3372B", "#9A6200", "#1F5FAE"
+
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)      # texto nitido en pantallas con escala
+    root = tk.Tk()
+    root.title("CanaryDefender")
+    scale = max(1.0, root.winfo_fpixels("1i") / 96)
+
+    def px(n: int) -> int:
+        return int(n * scale)
+
+    root.geometry(f"{px(880)}x{px(720)}")
+    root.minsize(px(780), px(660))
+    root.configure(bg=BG)
+    font, bold = ("Segoe UI", 10), ("Segoe UI", 10, "bold")
+
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    st.configure(".", background=BG, foreground=INK, font=font, bordercolor=LINE,
+                 lightcolor=LINE, darkcolor=LINE, focuscolor=BLUE)
+    st.configure("Card.TFrame", background=CARD)
+    st.configure("Card.TLabel", background=CARD)
+    st.configure("Muted.TLabel", background=CARD, foreground=MUTED)
+    st.configure("Head.TLabel", background=CARD, font=bold)
+    st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+    st.configure("TNotebook.Tab", padding=(px(20), px(9)), background="#E4E9EE", foreground=MUTED, font=bold)
+    st.map("TNotebook.Tab", background=[("selected", CARD)], foreground=[("selected", INK)],
+           padding=[("selected", (px(20), px(9)))], expand=[("selected", (0, 0, 0, 0))])
+    st.configure("TButton", padding=(px(14), px(7)), background=CARD, relief="solid", borderwidth=1)
+    st.map("TButton", background=[("disabled", "#EEF1F4"), ("active", "#EAF0F6")],
+           foreground=[("disabled", "#97A1AC")])
+    for name, color, hover in (("Green", GREEN, "#156840"), ("Red", RED, "#932C22"), ("Blue", BLUE, "#184C8C")):
+        st.configure(f"{name}.TButton", background=color, foreground="white", font=bold, bordercolor=color,
+                     lightcolor=color, darkcolor=color)
+        st.map(f"{name}.TButton", background=[("disabled", "#C3CBD4"), ("active", hover)],
+               foreground=[("disabled", "white")], bordercolor=[("disabled", "#C3CBD4")])
+    st.configure("TEntry", padding=px(6), fieldbackground="white")
+    st.configure("Treeview", rowheight=px(26), fieldbackground="white", background="white", borderwidth=0)
+    st.configure("Treeview.Heading", font=bold, background="#EDF1F5", relief="flat", padding=px(5))
+    st.map("Treeview", background=[("selected", "#D6E4F5")], foreground=[("selected", INK)])
+
+    def text_box(parent, height: int):
+        frame = tk.Frame(parent, bg=LINE, padx=1, pady=1)
+        box = tk.Text(frame, height=height, width=20, wrap="word", state="disabled", relief="flat", bg="#FAFBFC", fg=INK,
+                      font=("Consolas", 9), padx=px(8), pady=px(6))
+        bar = ttk.Scrollbar(frame, command=box.yview)
+        box.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        box.pack(side="left", fill="both", expand=True)
+        return frame, box
+
+    def table(parent, height: int, columns):
+        frame = tk.Frame(parent, bg=LINE, padx=1, pady=1)
+        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", height=height, selectmode="browse")
+        for key, title, width, stretch in columns:
+            tree.heading(key, text=title, anchor="w")
+            tree.column(key, width=px(width), stretch=stretch, anchor="w")
+        bar = ttk.Scrollbar(frame, command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        return frame, tree
+
+    header = tk.Frame(root, bg=DARK, padx=px(22), pady=px(14))
+    header.pack(fill="x")
+    tk.Label(header, text="CanaryDefender", bg=DARK, fg="white", font=("Segoe UI", 16, "bold")).pack(side="left")
+    tk.Label(header, text="Solo para laboratorio", bg=DARK, fg="#B9C6D4", font=font).pack(side="right")
+
+    tabs = ttk.Notebook(root)
+    tabs.pack(fill="both", expand=True, padx=px(18), pady=px(16))
+    guard = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
+    decrypt = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
+    tabs.add(guard, text="Protección")
+    tabs.add(decrypt, text="Descifrar archivos")
+
+    # --- Proteccion ---------------------------------------------------------
+    agent = {"thread": None, "stop": threading.Event(), "active": False}
+    threats = {}            # fila -> {"pid", "tree", "keys"}
+
+    top = ttk.Frame(guard, style="Card.TFrame")
+    top.pack(fill="x")
+    toggle = ttk.Button(top, width=20)
+    toggle.pack(side="right", anchor="n")
+    alert_btn = ttk.Button(top, text="Probar alerta")
+    alert_btn.pack(side="right", anchor="n", padx=px(10))
+    status = tk.Label(top, bg=CARD, font=("Segoe UI", 15, "bold"), anchor="w")
+    status.pack(fill="x")
+    detail = ttk.Label(top, style="Muted.TLabel")
+    detail.pack(fill="x", pady=(px(2), 0))
+
+    row = ttk.Frame(guard, style="Card.TFrame")
+    row.pack(fill="x", pady=(px(18), px(6)))
+    ttk.Label(row, text="Programas detenidos", style="Head.TLabel").pack(side="left")
+    kill_btn = ttk.Button(row, text="Terminar programa", style="Red.TButton", state="disabled")
+    kill_btn.pack(side="right")
+    use_btn = ttk.Button(row, text="Usar sus claves", state="disabled")
+    use_btn.pack(side="right", padx=px(10))
+    frame, threat_table = table(guard, 5, (("hora", "Hora", 80, False), ("pid", "PID", 70, False),
+                                           ("programa", "Programa", 330, True), ("estado", "Estado", 230, False)))
+    frame.pack(fill="x")
+    ttk.Label(guard, text="Registro", style="Head.TLabel").pack(anchor="w", pady=(px(16), px(6)))
+    frame, log_box = text_box(guard, 6)
+    frame.pack(fill="both", expand=True)
+
+    def show_state(state: str):
+        text, color, info, button, style = {
+            "off": ("Protección detenida", MUTED, "Los archivos señuelo no se están vigilando.",
+                    "Iniciar protección", "Green.TButton"),
+            "wait": ("Preparando…", AMBER, "Creando los señuelos y activando la auditoría.",
+                     "Espera…", "Green.TButton"),
+            "on": ("Protección activa", GREEN, "Si un programa modifica un señuelo, se suspende.",
+                   "Detener protección", "Red.TButton"),
+        }[state]
+        status.configure(text=text, fg=color)
+        detail.configure(text=info)
+        toggle.configure(text=button, style=style, state="disabled" if state == "wait" else "normal")
+
+    def agent_thread():
+        try:
+            run_agent(agent["stop"])
+        except Exception as e:
+            log(f"[!] El agente se detuvo por un error: {e!r}")
+        finally:
+            UI_EVENTS.put(("detenido",))
+
+    def on_toggle():
+        if agent["active"]:
+            agent["stop"].set()
+            return
+        agent["stop"] = threading.Event()
+        agent["thread"] = threading.Thread(target=agent_thread, name="agente", daemon=True)
+        show_state("wait")
+        agent["thread"].start()
+
+    def selected_threat():
+        sel = threat_table.selection()
+        return (sel[0], threats[sel[0]]) if sel else (None, None)
+
+    def refresh_buttons(_event=None):
+        item, t = selected_threat()
+        kill_btn.configure(state="normal" if t and t["ready"] and t["tree"] else "disabled")
+        use_btn.configure(state="normal" if t and t["keys"] else "disabled")
+
+    def on_kill():
+        item, t = selected_threat()
+        if not t or not messagebox.askyesno(
+                "Terminar programa", f"¿Terminar el programa con PID {t['pid']} y sus procesos hijos?\n\n"
+                "Su memoria ya se analizó. Después no se podrá volver a revisar."):
+            return
+        done, total = terminate_tree(t["tree"]), len(t["tree"])
+        if done == total:
+            t["tree"] = []
+        threat_table.set(item, "estado", "Terminado" if done == total else f"Terminados {done} de {total}")
+        refresh_buttons()
+
+    def on_use():
+        key_var.set(selected_threat()[1]["keys"])
+        tabs.select(decrypt)
+
+    toggle.configure(command=on_toggle)
+    kill_btn.configure(command=on_kill)
+    use_btn.configure(command=on_use)
+    alert_btn.configure(command=lambda: threading.Thread(target=test_alert, daemon=True).start())
+    threat_table.bind("<<TreeviewSelect>>", refresh_buttons)
+
+    # --- Descifrado ---------------------------------------------------------
+    key_var, folder_var = tk.StringVar(), tk.StringVar()
+    found = {"seed": "", "folder": ""}
+
+    def field(title: str, hint: str, var, buttons):
+        ttk.Label(decrypt, text=title, style="Head.TLabel").pack(anchor="w")
+        ttk.Label(decrypt, text=hint, style="Muted.TLabel").pack(anchor="w", pady=(0, px(4)))
+        line = ttk.Frame(decrypt, style="Card.TFrame")
+        line.pack(fill="x", pady=(0, px(12)))
+        made = []
+        for text, command in reversed(buttons):
+            b = ttk.Button(line, text=text, command=command)
+            b.pack(side="right", padx=(px(8), 0))
+            made.append(b)
+        ttk.Entry(line, textvariable=var).pack(side="left", fill="x", expand=True)
+        return made
+
+    def pick_keys():
+        p = filedialog.askopenfilename(parent=root, title="Archivo de claves", initialdir=BASE_DIR,
+                                       filetypes=[("Archivos de claves", "*.txt")])
+        if p:
+            key_var.set(os.path.normpath(p))
+
+    def pick_folder():
+        p = filedialog.askdirectory(parent=root, title="Carpeta con los archivos .ecc", mustexist=True)
+        if p:
+            folder_var.set(os.path.normpath(p))
+
+    def pick_dump():
+        p = filedialog.askopenfilename(parent=root, title="Volcado de memoria", initialdir=BASE_DIR,
+                                       filetypes=[("Volcados de memoria", "*.dmp")])
+        if not p:
+            return
+        m = re.search(r"PID_(\d+)", os.path.basename(p))
+
+        def job():
+            print("[*] Buscando claves en el volcado. Puede tardar varios minutos.")
+            path = extract_keys_from_dump(os.path.normpath(p), int(m.group(1)) if m else 0)
+            UI_EVENTS.put(("claves", path))
+        work(job, "Buscando claves…")
+
+    inputs = field("1. Claves", "Elige un archivo de claves o pega una clave de 64 caracteres.", key_var,
+                   (("Elegir archivo…", pick_keys), ("Buscar en un volcado…", pick_dump)))
+    inputs += field("2. Carpeta", "La carpeta que contiene los archivos .ecc.", folder_var,
+                    (("Elegir carpeta…", pick_folder),))
+    line = ttk.Frame(decrypt, style="Card.TFrame")
+    line.pack(fill="x", pady=(0, px(12)))
+    test_btn = ttk.Button(line, text="Probar claves", style="Blue.TButton")
+    test_btn.pack(side="left")
+    restore_btn = ttk.Button(line, text="Descifrar archivos", style="Green.TButton", state="disabled")
+    restore_btn.pack(side="left", padx=px(10))
+    result = tk.Label(line, bg=CARD, font=bold, anchor="w")
+    result.pack(side="left", fill="x", expand=True, padx=px(6))
+    frame, key_table = table(decrypt, 4, (("n", "N.º", 60, False), ("clave", "Clave", 480, True),
+                                          ("resultado", "Resultado", 120, False)))
+    key_table.tag_configure("ok", foreground=GREEN, font=bold)
+    key_table.tag_configure("no", foreground=MUTED)
+    frame.pack(fill="x")
+    ttk.Label(decrypt, text="Detalle", style="Head.TLabel").pack(anchor="w", pady=(px(14), px(6)))
+    frame, detail_box = text_box(decrypt, 4)
+    frame.pack(fill="both", expand=True)
+
+    def forget_key(*_):
+        """Si cambian las claves o la carpeta, hay que volver a probar antes de descifrar."""
+        found["seed"] = ""
+        restore_btn.configure(state="disabled")
+        result.configure(text="")
+
+    key_var.trace_add("write", forget_key)
+    folder_var.trace_add("write", forget_key)
+
+    def work(job, message: str):
+        for b in (test_btn, restore_btn, *inputs):
+            b.configure(state="disabled")
+        result.configure(text=message, fg=AMBER)
+
+        def runner():
+            try:
+                job()
+            except Exception as e:
+                print(f"[-] Error: {e}")
+                UI_EVENTS.put(("resultado", "No se pudo completar. Revisa el detalle.", False))
+            finally:
+                UI_EVENTS.put(("libre",))
+        threading.Thread(target=runner, name="descifrado", daemon=True).start()
+
+    def on_test():
+        key, folder = key_var.get().strip().strip('"'), folder_var.get().strip().strip('"')
+        is_key = bool(re.fullmatch(r"[0-9A-Fa-f]{64}", key))
+        if not is_key and not os.path.isfile(key):
+            result.configure(text="Elige un archivo de claves o pega una clave válida.", fg=RED)
+            return
+        if not os.path.isdir(folder):
+            result.configure(text="Elige la carpeta con los archivos .ecc.", fg=RED)
+            return
+        key_table.delete(*key_table.get_children())
+        forget_key()
+
+        def job():
+            seeds = [key.lower()] if is_key else restaurador.load_seeds(key)
+            if not seeds:
+                UI_EVENTS.put(("resultado", "El archivo no contiene claves.", False))
+                return
+            seed = restaurador.find_seed(seeds, folder, lambda *a: UI_EVENTS.put(("prueba", *a)))
+            if seed:
+                UI_EVENTS.put(("correcta", seed, folder))
+            else:
+                UI_EVENTS.put(("resultado", "Ninguna clave sirve para esta carpeta.", False))
+        work(job, "Probando claves…")
+
+    def on_restore():
+        seed, folder = found["seed"], found["folder"]
+        if not seed or not messagebox.askyesno(
+                "Descifrar archivos", f"¿Descifrar los archivos .ecc de esta carpeta?\n\n{folder}\n\n"
+                "Los .ecc no se borran y no se sobrescribe ningún archivo."):
+            return
+
+        def job():
+            ok = restaurador.restore_directory(seed, folder)
+            UI_EVENTS.put(("resultado", "Archivos descifrados. Revisa el detalle." if ok
+                           else "No se descifró ningún archivo.", ok))
+        work(job, "Descifrando…")
+
+    test_btn.configure(command=on_test)
+    restore_btn.configure(command=on_restore)
+
+    def on_tab(_event=None):
+        if tabs.index("current") == 1 and not key_var.get():
+            key_var.set(newest_key_file())
+
+    tabs.bind("<<NotebookTabChanged>>", on_tab)
+
+    # --- Avisos de los hilos ------------------------------------------------
+    def handle(kind, *data):
+        if kind == "texto":
+            box = detail_box if data[0] == "descifrado" else log_box
+            box.configure(state="normal")
+            box.insert("end", data[1])
+            if int(box.index("end-1c").split(".")[0]) > 2000:
+                box.delete("1.0", "500.0")
+            box.configure(state="disabled")
+            box.see("end-1c linestart -1 lines")
+        elif kind == "activo":
+            agent["active"] = True
+            show_state("on")
+        elif kind == "detenido":
+            failed = not agent["active"] and not agent["stop"].is_set()
+            agent["active"] = False
+            show_state("off")
+            if failed:
+                status.configure(text="No se pudo iniciar", fg=RED)
+                detail.configure(text="Revisa el motivo en el registro.")
+        elif kind == "amenaza":
+            pid, path, tree = data
+            item = threat_table.insert("", 0, values=(datetime.now().strftime("%H:%M:%S"), pid, path,
+                                                      "Suspendido, analizando…"))
+            threats[item] = {"pid": pid, "tree": tree, "keys": "", "ready": False}
+            threat_table.selection_set(item)
+            tabs.select(guard)
+        elif kind == "analizado":
+            for item, t in threats.items():
+                if t["pid"] == data[0] and not t["ready"]:
+                    t["ready"], t["keys"] = True, data[1]
+                    state = "Terminado" if AUTO_KILL else "Suspendido"
+                    if AUTO_KILL:
+                        t["tree"] = []
+                    threat_table.set(item, "estado", f"{state}, {'con' if data[1] else 'sin'} claves")
+            refresh_buttons()
+        elif kind == "prueba":
+            n, seed, ok = data
+            item = key_table.insert("", "end", values=(n, seed, "Correcta" if ok else "No sirve"),
+                                    tags=("ok" if ok else "no",))
+            key_table.see(item)
+        elif kind == "correcta":
+            found["seed"], found["folder"] = data
+            result.configure(text="Clave correcta. Ya puedes descifrar.", fg=GREEN)
+        elif kind == "claves":
+            if data[0]:
+                key_var.set(data[0])
+            result.configure(text="Claves encontradas. Elige la carpeta y pruébalas." if data[0]
+                             else "No se encontraron claves en el volcado.", fg=GREEN if data[0] else RED)
+        elif kind == "resultado":
+            result.configure(text=data[0], fg=GREEN if data[1] else RED)
+        elif kind == "libre":
+            for b in (test_btn, *inputs):
+                b.configure(state="normal")
+            restore_btn.configure(state="normal" if found["seed"] else "disabled")
+
+    def poll():
+        try:
+            for _ in range(300):        # por tandas, para que la ventana siga respondiendo
+                handle(*UI_EVENTS.get_nowait())
+        except queue.Empty:
+            pass
+        root.after(100, poll)
+
+    def on_close():
+        t = agent["thread"]
+        if t and t.is_alive():
+            if not messagebox.askyesno("Cerrar CanaryDefender", "La protección está activa.\n\n"
+                                       "¿Detenerla y cerrar el programa?"):
+                return
+            agent["stop"].set()
+            t.join(timeout=10)          # con HARDEN, salir sin revertir provoca una pantalla azul
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    sys.stdout = sys.stderr = UiStream()
+    show_state("off")
+    if autostart:
+        on_toggle()
+    poll()
+    root.mainloop()
+
+
 def test_alert():
     n = show_popup("CanaryDefender - Prueba", "Esta es una prueba del aviso. No se detecto ninguna amenaza.")
-    print(f"Avisos mostrados: {n}")
+    log(f"[*] Prueba de alerta: {n} aviso(s) mostrado(s)")
 
 
-def menu_scan():
-    dmp = restaurador.pick_path("Volcado de memoria", pattern="*.dmp")
-    if not dmp:
-        print("Cancelado.")
-        return
-    m = re.search(r"PID_(\d+)", os.path.basename(dmp))
-    print("Analizando, puede tardar varios minutos...")
-    extract_keys_from_dump(dmp, int(m.group(1)) if m else 0)
-
-
-def menu():
-    options = {"1": run_agent, "2": restaurador.interactive, "3": menu_scan, "4": test_alert}
-    while True:
-        print("\n=== CanaryDefender (solo para laboratorio) ===\n"
-              "  1. Iniciar proteccion (detener con Ctrl + C)\n"
-              "  2. Probar claves y descifrar archivos .ecc\n"
-              "  3. Buscar claves en un volcado .dmp\n"
-              "  4. Probar la alerta\n"
-              "  0. Salir")
+def attach_console():
+    """El .exe no tiene consola: usa la de quien lo llamo para mostrar el resultado de un comando."""
+    if sys.stdout is None:
         try:
-            choice = input("Opcion: ").strip()
-            if choice == "0":
-                return
-            if choice not in options:
-                print("Opcion no valida.")
-                continue
-            options[choice]()
-        except EOFError:
-            return
-        except KeyboardInterrupt:
-            print("\nCancelado.")
-        except SystemExit:
-            pass                        # el agente no pudo iniciar; el motivo ya se mostro
-        except Exception as e:
-            log(f"[!] Error: {e!r}")
-        if choice == "1":               # el agente se inicia una sola vez por proceso
-            input("Presiona Enter para cerrar.")
-            return
+            if kernel32.AttachConsole(0xFFFFFFFF):
+                sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    if sys.stdout is None:
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--descifrar"]:     # no necesita ser administrador
+        attach_console()
         sys.exit(restaurador.main(args[1:]))
-    if not ctypes.windll.shell32.IsUserAnAdmin():
-        print("Ejecuta como Administrador.")
-        sys.exit(1)
-    os.makedirs(BASE_DIR, exist_ok=True)
-    if not args:
-        menu()
-    elif args == ["--proteger"]:
-        run_agent()
-    elif args == ["--probar-alerta"]:
-        test_alert()
-    else:
+    if args not in ([], ["--proteger"], ["--probar-alerta"]):
+        attach_console()
         print("Uso: CanaryDefender.exe [--proteger | --probar-alerta | --descifrar <CLAVES> <CARPETA>]")
         sys.exit(1)
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        ctypes.windll.user32.MessageBoxW(None, "Ejecuta el programa como administrador.", "CanaryDefender", 0x30)
+        sys.exit(1)
+    os.makedirs(BASE_DIR, exist_ok=True)
+    if args == ["--probar-alerta"]:
+        attach_console()
+        test_alert()
+    else:
+        run_window(autostart=args == ["--proteger"])
 
 
 if __name__ == "__main__":

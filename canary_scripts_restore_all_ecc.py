@@ -5,8 +5,7 @@ formato conocido (como los canarios .docx) y verifica su firma. AES-CBC no avisa
 clave es incorrecta: sin esta comprobacion se escribiria basura.
 Nunca sobrescribe archivos existentes ni borra los .ecc.
 
-Sin argumentos (doble clic) funciona de forma manual: pide las claves y la carpeta,
-prueba cada clave y pregunta antes de descifrar.
+La ventana de CanaryDefender usa estas mismas funciones.
 """
 import os
 import re
@@ -18,7 +17,6 @@ from ctypes import wintypes
 
 bcrypt = ctypes.WinDLL("bcrypt.dll")
 
-KEYS_DIR = r"C:\CanaryDefender"      # donde el agente guarda Recovered_Keys_PID_*.txt
 HEADER_LEN = 20     # IV (16) + tamano original (4)
 ZIP, OLE = b"PK\x03\x04", b"\xD0\xCF\x11\xE0"
 SIGNATURES = {
@@ -134,8 +132,11 @@ def load_seeds(txt_path: str) -> list:
     return list(dict.fromkeys(x.lower() for x in found))
 
 
-def find_seed(seeds: list, base_dir: str):
-    """Prueba cada semilla contra una muestra de .ecc verificables. No escribe nada."""
+def find_seed(seeds: list, base_dir: str, on_result=None):
+    """Prueba cada semilla contra una muestra de .ecc verificables. No escribe nada.
+
+    on_result(numero, semilla, sirve) se llama despues de probar cada una.
+    """
     sample = [os.path.join(root, fn) for root, _, names in os.walk(base_dir) for fn in names
               if fn.lower().endswith(".ecc") and expected_signature(fn)]
     # Primero los canarios (!00_...): su contenido es conocido.
@@ -148,11 +149,14 @@ def find_seed(seeds: list, base_dir: str):
         for path in sample:
             try:
                 if key_matches(aes_key, path, expected_signature(path)):
+                    if on_result:
+                        on_result(n, seed_hex, True)
                     print(f"[+] Clave encontrada: candidata {n} de {len(seeds)}: {seed_hex}")
                     return seed_hex
             except (OSError, RuntimeError) as e:
                 print(f"[-] No se pudo comprobar {path}: {e}")
-        print(f"[-] Candidata {n} de {len(seeds)} no sirve: {seed_hex}")
+        if on_result:
+            on_result(n, seed_hex, False)
     print(f"[-] Ninguna de las {len(seeds)} candidatas es correcta. No se escribio nada.")
     return None
 
@@ -190,92 +194,6 @@ def restore_directory(seed_hex: str, base_dir: str, force: bool = False) -> bool
     return count > 0
 
 
-def pick_path(title: str, folder: bool = False, pattern: str = "*.*", initial: str = "") -> str:
-    """Abre una ventana para elegir archivo o carpeta. Si no hay interfaz grafica, pide la ruta."""
-    try:
-        import tkinter
-        from tkinter import filedialog
-        root = tkinter.Tk()
-    except Exception as e:
-        print(f"[!] No se pudo abrir la ventana ({e}).")
-        return input(f"{title}. Escribe la ruta: ").strip().strip('"')
-    try:
-        root.withdraw()
-        root.attributes("-topmost", True)
-        if folder:
-            path = filedialog.askdirectory(parent=root, title=title, mustexist=True)
-        else:
-            path = filedialog.askopenfilename(parent=root, title=title, initialdir=KEYS_DIR, initialfile=initial,
-                                              filetypes=[(title, pattern)])
-    finally:
-        root.destroy()
-    return os.path.normpath(path) if path else ""
-
-
-def newest_key_file() -> str:
-    try:
-        names = [n for n in os.listdir(KEYS_DIR) if re.fullmatch(r"Recovered_Keys_PID_\d+\.txt", n)]
-    except OSError:
-        return ""
-    return max(names, key=lambda n: os.path.getmtime(os.path.join(KEYS_DIR, n)), default="")
-
-
-def interactive():
-    """Prueba manual: elige las claves y la carpeta, muestra el resultado y pregunta antes de descifrar."""
-    print("\n=== Probar claves y descifrar archivos .ecc ===")
-    text = input("Pega una clave de 64 caracteres, o presiona Enter para elegir un archivo de claves: ").strip()
-    if text:
-        if not re.fullmatch(r"[0-9A-Fa-f]{64}", text):
-            print("[-] La clave debe tener 64 caracteres hexadecimales.")
-            return
-        seeds = [text.lower()]
-    else:
-        newest = newest_key_file()
-        if not newest:
-            print(f"[!] No hay claves recuperadas en {KEYS_DIR}. Puedes elegir un archivo de otra carpeta.")
-        key_file = pick_path("Archivo de claves", pattern="*.txt", initial=newest)
-        if not key_file:
-            print("Cancelado.")
-            return
-        seeds = load_seeds(key_file)
-        if not seeds:
-            print("[-] El archivo no contiene lineas 'SeedHex64: ...'.")
-            return
-    print(f"[*] Claves para probar: {len(seeds)}. Elige la carpeta con los archivos .ecc.")
-    folder = pick_path("Carpeta con los archivos .ecc", folder=True)
-    if not folder:
-        print("Cancelado.")
-        return
-    seed = find_seed(seeds, folder)
-    if not seed:
-        return
-    if input("Descifrar ahora todos los .ecc de la carpeta? (s/n): ").strip().lower() in ("s", "si"):
-        restore_directory(seed, folder)
-    else:
-        print("No se escribio nada.")
-
-
-def run_manual() -> int:
-    """Doble clic: pide permisos de administrador (las claves estan protegidas) y repite hasta salir."""
-    shell32 = ctypes.windll.shell32
-    if not shell32.IsUserAnAdmin():
-        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"   # la ventana nueva usa su propia carpeta temporal
-        params = "" if getattr(sys, "frozen", False) else f'"{os.path.abspath(__file__)}"'
-        if shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1) > 32:
-            return 0                    # sigue en la ventana con permisos
-        print("[!] Sin permisos de administrador no se pueden leer las claves de " + KEYS_DIR)
-    try:
-        while True:
-            try:
-                interactive()
-            except (OSError, UnicodeError, RuntimeError) as e:
-                print(f"[-] Error: {e}")
-            if input("\nEnter para probar otra vez, 0 para salir: ").strip() == "0":
-                return 0
-    except (EOFError, KeyboardInterrupt):
-        return 0
-
-
 def main(argv: list) -> int:
     """Codigo de salida: 0 restaurado, 1 uso incorrecto, 2 sin clave valida o nada restaurado."""
     args = [a for a in argv if a != "--forzar"]
@@ -301,4 +219,4 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]) if len(sys.argv) > 1 else run_manual())
+    sys.exit(main(sys.argv[1:]))

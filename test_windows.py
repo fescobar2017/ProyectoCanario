@@ -54,6 +54,18 @@ def test_restore(cmd):
     print("[+] Restaurador: OK", cmd)
 
 
+def test_window(agent):
+    """Construye la ventana real y la cierra, sin iniciar la proteccion."""
+    import tkinter
+    original = tkinter.Tk.mainloop, sys.stdout, sys.stderr
+    tkinter.Tk.mainloop = lambda self, n=0: (self.update(), self.destroy())
+    try:
+        agent.run_window()
+    finally:
+        tkinter.Tk.mainloop, sys.stdout, sys.stderr = original
+    print("[+] Ventana: OK")
+
+
 def main(cmd):
     test_restore(cmd)
 
@@ -64,6 +76,7 @@ def main(cmd):
         assert agent.pid_create_time(os.getpid()) > 0, "no se pudo leer la hora de creacion"
         print("[+] Carpetas de usuario:", agent.user_folders())
         print("[+] Agente: carga OK")
+        test_window(agent)
         exe = os.path.join("dist", "CanaryDefender.exe")
         if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar
             test_restore([exe, "--descifrar"])

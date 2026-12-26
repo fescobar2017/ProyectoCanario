@@ -31,12 +31,10 @@ jobs:
       - name: Compilar
         shell: bash
         run: |
-          pyinstaller --onefile --console --uac-admin --name CanaryDefender proyecto_canario.py
-          pyinstaller --onefile --console --name RestaurarECC canary_scripts_restore_all_ecc.py
-          pyinstaller --onefile --console --name BuscarClaves canary_scripts_buscar_key_dump.py
+          pyinstaller --onefile --windowed --uac-admin --name CanaryDefender proyecto_canario.py
 
       - name: Probar en Windows
-        run: python test_windows.py dist/RestaurarECC.exe
+        run: python test_windows.py dist/CanaryDefender.exe --descifrar
 
       - name: Calcular SHA-256
         shell: bash
