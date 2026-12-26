@@ -35,7 +35,7 @@ def run(cmd, *args) -> int:
     return r.returncode
 
 
-def main(cmd):
+def test_restore(cmd):
     with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as k:
         doc = os.path.join(t, "!00_trampa_control.docx")
         make_ecc(doc, DOCX)
@@ -51,7 +51,11 @@ def main(cmd):
         assert run(cmd, keys, t) == 0, "no encontro la clave correcta"
         assert read(os.path.join(t, "!00_trampa_control.restaurado.docx")) == DOCX, "contenido distinto"
         assert read(doc) == b"COPIA PREVIA", "sobrescribio un archivo existente"
-    print("[+] Restaurador: OK")
+    print("[+] Restaurador: OK", cmd)
+
+
+def main(cmd):
+    test_restore(cmd)
 
     if sys.platform == "win32":
         import proyecto_canario as agent    # carga las DLL y sus firmas; main() no se ejecuta
@@ -60,6 +64,9 @@ def main(cmd):
         assert agent.pid_create_time(os.getpid()) > 0, "no se pudo leer la hora de creacion"
         print("[+] Carpetas de usuario:", agent.user_folders())
         print("[+] Agente: carga OK")
+        exe = os.path.join("dist", "CanaryDefender.exe")
+        if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar
+            test_restore([exe, "--descifrar"])
 
 
 if __name__ == "__main__":

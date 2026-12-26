@@ -31,6 +31,8 @@ import winreg
 from ctypes import wintypes as w
 from datetime import datetime, timezone
 
+import canary_scripts_restore_all_ecc as restaurador
+
 # ----------------------------------------------------------------------------
 # CONFIGURACION
 # ----------------------------------------------------------------------------
@@ -855,16 +857,8 @@ _CALLBACK = EVT_SUBSCRIBE_CALLBACK(on_event)   # referencia global: evita que el
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def main():
-    if not ctypes.windll.shell32.IsUserAnAdmin():
-        print("Ejecuta como Administrador.")
-        sys.exit(1)
-
+def run_agent():
     os.makedirs(BASE_DIR, exist_ok=True)
-    if "--probar-alerta" in sys.argv:       # muestra el popup de ejemplo y termina
-        n = show_popup("CanaryDefender - Prueba", "Esta es una prueba del aviso. No se detecto ninguna amenaza.")
-        print(f"Avisos mostrados: {n}")
-        return
     enable_privilege("SeDebugPrivilege")
     enable_privilege("SeSecurityPrivilege")
     kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), HIGH_PRIORITY_CLASS)
@@ -901,6 +895,73 @@ def main():
             set_critical_process(False)   # evita BSOD al salir limpiamente
         wevtapi.EvtClose(hSub)
         log("[*] Agente detenido.")
+
+
+# ----------------------------------------------------------------------------
+# Menu: todas las funciones en un solo ejecutable
+# ----------------------------------------------------------------------------
+def test_alert():
+    n = show_popup("CanaryDefender - Prueba", "Esta es una prueba del aviso. No se detecto ninguna amenaza.")
+    print(f"Avisos mostrados: {n}")
+
+
+def menu_scan():
+    dmp = restaurador.pick_path("Volcado de memoria", pattern="*.dmp")
+    if not dmp:
+        print("Cancelado.")
+        return
+    m = re.search(r"PID_(\d+)", os.path.basename(dmp))
+    print("Analizando, puede tardar varios minutos...")
+    extract_keys_from_dump(dmp, int(m.group(1)) if m else 0)
+
+
+def menu():
+    options = {"1": run_agent, "2": restaurador.interactive, "3": menu_scan, "4": test_alert}
+    while True:
+        print("\n=== CanaryDefender (solo para laboratorio) ===\n"
+              "  1. Iniciar proteccion (detener con Ctrl + C)\n"
+              "  2. Probar claves y descifrar archivos .ecc\n"
+              "  3. Buscar claves en un volcado .dmp\n"
+              "  4. Probar la alerta\n"
+              "  0. Salir")
+        try:
+            choice = input("Opcion: ").strip()
+            if choice == "0":
+                return
+            if choice not in options:
+                print("Opcion no valida.")
+                continue
+            options[choice]()
+        except EOFError:
+            return
+        except KeyboardInterrupt:
+            print("\nCancelado.")
+        except SystemExit:
+            pass                        # el agente no pudo iniciar; el motivo ya se mostro
+        except Exception as e:
+            log(f"[!] Error: {e!r}")
+        if choice == "1":               # el agente se inicia una sola vez por proceso
+            input("Presiona Enter para cerrar.")
+            return
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--descifrar"]:     # no necesita ser administrador
+        sys.exit(restaurador.main(args[1:]))
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        print("Ejecuta como Administrador.")
+        sys.exit(1)
+    os.makedirs(BASE_DIR, exist_ok=True)
+    if not args:
+        menu()
+    elif args == ["--proteger"]:
+        run_agent()
+    elif args == ["--probar-alerta"]:
+        test_alert()
+    else:
+        print("Uso: CanaryDefender.exe [--proteger | --probar-alerta | --descifrar <CLAVES> <CARPETA>]")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

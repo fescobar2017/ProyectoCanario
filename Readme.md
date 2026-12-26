@@ -30,12 +30,9 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 
 | Archivo | Función | Ejecutable |
 |---|---|---|
-| `proyecto_canario.py` | Agente: señuelos, detección, suspensión, alerta, volcado y búsqueda de claves | `CanaryDefender.exe` |
+| `proyecto_canario.py` | Programa principal: menú, agente, búsqueda de claves y descifrado | **`CanaryDefender.exe`** (incluye todo) |
 | `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | `BuscarClaves.exe` |
-| `canary_scripts_restore_all_ecc.py` | Comprueba las claves y restaura archivos `.ecc` | `RestaurarECC.exe` |
-| `descifrar_archivos.ps1` | Asistente con ventanas para usar `RestaurarECC.exe` | Acceso directo **Descifrar archivos** |
-| `actualizar_canario.ps1` | Busca e instala nuevas versiones | |
-| `instalador.iss` | Instalador único (Inno Setup) | `ProyectoCanario-Instalador.exe` |
+| `canary_scripts_restore_all_ecc.py` | Programa manual: prueba las claves encontradas y restaura archivos `.ecc` | `RestaurarECC.exe` |
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
 | `CARTA_GANTT.md` | Planificación y evolución del proyecto | |
@@ -46,27 +43,30 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 - Permisos de administrador para ejecutar el agente.
 - Python 3.12 solo si se ejecuta desde el código fuente. No necesita paquetes adicionales.
 
-## Descarga e instalación
+## Descarga
 
-1. En la máquina virtual, descarga [ProyectoCanario-Instalador.exe](https://github.com/fescobar2017/ProyectoCanario/releases/latest/download/ProyectoCanario-Instalador.exe). No requiere iniciar sesión en GitHub.
-2. Ejecútalo y acepta los permisos de administrador.
-3. Elige si quieres accesos directos en el escritorio y actualización automática.
+En la máquina virtual, descarga [CanaryDefender.exe](https://github.com/fescobar2017/ProyectoCanario/releases/latest/download/CanaryDefender.exe). Es un solo archivo, no se instala y no requiere iniciar sesión en GitHub.
 
-Los programas quedan en `C:\Program Files\ProyectoCanario`. En cada [Release](https://github.com/fescobar2017/ProyectoCanario/releases) está también `SHA256SUMS.txt`, para comprobar la integridad del instalador.
+En cada [Release](https://github.com/fescobar2017/ProyectoCanario/releases) están también:
 
-Con la actualización automática, se busca una versión nueva al iniciar sesión y cada hora. Si algún programa está abierto, se espera a que se cierre. El registro queda en `actualizador.log`, en la misma carpeta.
+- `RestaurarECC.exe`: programa manual para probar las claves encontradas y descifrar;
+- `BuscarClaves.exe`: búsqueda de claves en un volcado, por comandos;
+- `SHA256SUMS.txt`: para comprobar la integridad.
 
 Los ejecutables no están firmados, por lo que Windows Defender o SmartScreen pueden advertir sobre ellos.
 
 ## Uso
 
-Lo más simple es usar los accesos directos **Canary Defender** (inicia el agente) y **Descifrar archivos** (restaura los `.ecc`).
+Abre `CanaryDefender.exe`, acepta los permisos de administrador y elige una opción:
 
-Para usar los comandos siguientes, abre PowerShell como administrador y entra a la carpeta:
+| Opción | Función |
+|---|---|
+| 1 | Iniciar la protección |
+| 2 | Probar las claves encontradas y descifrar archivos `.ecc` |
+| 3 | Buscar claves en un volcado `.dmp` |
+| 4 | Probar la alerta |
 
-```powershell
-cd "C:\Program Files\ProyectoCanario"
-```
+También se puede usar por comandos, desde PowerShell como administrador en la carpeta del ejecutable.
 
 ### 1. Probar la alerta
 
@@ -77,7 +77,7 @@ cd "C:\Program Files\ProyectoCanario"
 ### 2. Iniciar el agente
 
 ```powershell
-.\CanaryDefender.exe
+.\CanaryDefender.exe --proteger
 ```
 
 Estará listo cuando muestre `CanaryDefender v4.0 ACTIVO`. Se detiene con **Ctrl + C**.
@@ -94,12 +94,19 @@ Esa ventana debería quedar suspendida y debería aparecer la alerta. El agente 
 
 ### 4. Restaurar archivos de prueba
 
-Abre **Descifrar archivos**, elige el archivo de claves y luego la carpeta con los `.ecc`.
+Abre `RestaurarECC.exe` con doble clic, o elige la opción 2 del menú de `CanaryDefender.exe`:
 
-También se puede hacer por comandos. Reemplaza `1234` por el PID que indicó el agente:
+1. Presiona Enter para elegir el archivo de claves, o pega una clave de 64 caracteres.
+2. Elige la carpeta con los `.ecc`.
+3. El programa prueba cada clave y muestra cuál sirve.
+4. Confirma con `s` para descifrar.
+
+Se puede usar mientras el agente sigue activo.
+
+Por comandos, reemplaza `1234` por el PID que indicó el agente:
 
 ```powershell
-.\RestaurarECC.exe C:\CanaryDefender\Recovered_Keys_PID_1234.txt C:\carpeta_prueba
+.\CanaryDefender.exe --descifrar C:\CanaryDefender\Recovered_Keys_PID_1234.txt C:\carpeta_prueba
 ```
 
 También acepta una sola clave de 64 caracteres hexadecimales en lugar del archivo. El programa:
@@ -151,7 +158,7 @@ Se cambia al inicio de `proyecto_canario.py`:
 
 ## Compilación y pruebas automáticas
 
-GitHub Actions compila los ejecutables y el instalador en Windows cada vez que cambia un `.py` o un archivo del instalador. Los cambios en `main` se publican como un Release nuevo si pasan todas las pruebas. Antes de publicarlos comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue y que el instalador se instale correctamente.
+GitHub Actions compila los ejecutables en Windows cada vez que cambia un `.py`. Los cambios en `main` se publican como un Release nuevo si pasan todas las pruebas. Antes de publicarlos comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue y que `CanaryDefender.exe` descifre por sí solo.
 
 La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se validan en la máquina virtual.
 
@@ -164,7 +171,7 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 - Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
 - Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.
 - Los usuarios creados después de iniciar el agente no tienen señuelos hasta que se reinicie.
-- El agente se ejecuta como programa de consola. El repositorio no incluye una versión como servicio de Windows.
+- El agente se ejecuta como programa de consola. El repositorio no incluye una versión como servicio de Windows ni un instalador.
 
 ## Seguridad de las evidencias
 
