@@ -3,14 +3,17 @@ name: Compilar ejecutables
 on:
   workflow_dispatch:        # boton "Run workflow" en la pestana Actions
   push:
-    branches: ["**"]
-    tags: ["v*"]            # un tag como v4.1 ademas publica un Release
+    branches: ["**"]        # todas las ramas compilan; solo la principal publica
+    tags: ["v*"]            # un tag como v5.0 publica un Release con ese nombre
     paths:
       - "**.py"
       - ".github/workflows/build.yml"
 
 permissions:
   contents: read
+
+env:
+  VERSION_BASE: "v4.1"      # los releases automaticos quedan como v4.1.<numero de ejecucion>
 
 jobs:
   build:
@@ -46,7 +49,10 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Publica desde la rama principal (push o boton) o desde un tag v*
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -56,8 +62,25 @@ jobs:
         with:
           name: ProyectoCanario-exe
           path: dist
+
       - name: Publicar Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "ProyectoCanario $TAG" --generate-notes
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${VERSION_BASE}.${GITHUB_RUN_NUMBER}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Si se repite la misma ejecucion, reemplaza los archivos
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "ProyectoCanario $TAG" \
+              --generate-notes \
+              --latest
+          fi
