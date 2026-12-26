@@ -33,6 +33,7 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 | `proyecto_canario.py` | Programa principal: ventana, agente, búsqueda de claves y descifrado | **`CanaryDefender.exe`** (incluye todo) |
 | `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | Solo desde el código fuente; la ventana incluye esta función |
 | `canary_scripts_restore_all_ecc.py` | Prueba las claves encontradas y restaura archivos `.ecc` | Incluido en `CanaryDefender.exe` |
+| `recursos.py` | Logo e icono de la ventana | Incluido en `CanaryDefender.exe` |
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
 | `CARTA_GANTT.md` | Planificación y evolución del proyecto | |

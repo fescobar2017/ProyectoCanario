@@ -32,12 +32,16 @@ from ctypes import wintypes as w
 from datetime import datetime, timezone
 
 import canary_scripts_restore_all_ecc as restaurador
+import recursos
 
 # ----------------------------------------------------------------------------
 # CONFIGURACION
 # ----------------------------------------------------------------------------
 BASE_DIR = r"C:\CanaryDefender"
 LOG_FILE = os.path.join(BASE_DIR, "edr_audit.log")
+
+PROJECT = "Proyecto de Título"     # textos del encabezado de la ventana
+AUTHOR = "Francisco Escobar"
 
 HARDEN = False          # BreakOnTermination + DACL extremo (si el agente cae => BSOD)
 AUTO_KILL = False       # False: deja el arbol suspendido y solo alerta
@@ -961,8 +965,9 @@ def run_window(autostart: bool = False):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    BG, CARD, INK, MUTED, LINE = "#F3F5F7", "#FFFFFF", "#17202B", "#5B6775", "#D8DEE5"
-    DARK, GREEN, RED, AMBER, BLUE = "#16263A", "#1B7F4F", "#B3372B", "#9A6200", "#1F5FAE"
+    BG, CARD, INK, MUTED, LINE = "#F4F4F2", "#FFFFFF", "#17202B", "#5B6775", "#D8DEE5"
+    GREEN, RED, AMBER, BLUE = "#1B7F4F", "#B3372B", "#9A6200", "#1F5FAE"
+    BRAND_RED, BRAND_YELLOW = "#D5121E", "#F6A623"      # colores del logo institucional
 
     ctypes.windll.shcore.SetProcessDpiAwareness(1)      # texto nitido en pantallas con escala
     root = tk.Tk()
@@ -972,8 +977,11 @@ def run_window(autostart: bool = False):
     def px(n: int) -> int:
         return int(n * scale)
 
-    root.geometry(f"{px(880)}x{px(720)}")
-    root.minsize(px(780), px(660))
+    # En pantallas pequenas (maquinas virtuales) se ajusta al espacio disponible.
+    width = min(px(900), root.winfo_screenwidth() - px(20))
+    height = min(px(760), root.winfo_screenheight() - px(90))
+    root.geometry(f"{width}x{height}+{(root.winfo_screenwidth() - width) // 2}+{px(10)}")
+    root.minsize(min(px(780), width), min(px(600), height))
     root.configure(bg=BG)
     font, bold = ("Segoe UI", 10), ("Segoe UI", 10, "bold")
 
@@ -987,7 +995,7 @@ def run_window(autostart: bool = False):
     st.configure("Head.TLabel", background=CARD, font=bold)
     st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
     st.configure("TNotebook.Tab", padding=(px(20), px(9)), background="#E4E9EE", foreground=MUTED, font=bold)
-    st.map("TNotebook.Tab", background=[("selected", CARD)], foreground=[("selected", INK)],
+    st.map("TNotebook.Tab", background=[("selected", CARD)], foreground=[("selected", BRAND_RED)],
            padding=[("selected", (px(20), px(9)))], expand=[("selected", (0, 0, 0, 0))])
     st.configure("TButton", padding=(px(14), px(7)), background=CARD, relief="solid", borderwidth=1)
     st.map("TButton", background=[("disabled", "#EEF1F4"), ("active", "#EAF0F6")],
@@ -1024,13 +1032,30 @@ def run_window(autostart: bool = False):
         tree.pack(side="left", fill="both", expand=True)
         return frame, tree
 
-    header = tk.Frame(root, bg=DARK, padx=px(22), pady=px(14))
+    root.iconphoto(True, tk.PhotoImage(master=root, data=recursos.ICON))
+    size = min(recursos.LOGO, key=lambda h: abs(h - px(46)))
+    root.logo = tk.PhotoImage(master=root, data=recursos.LOGO[size])    # la referencia evita que se borre
+
+    header = tk.Frame(root, bg=CARD, padx=px(22), pady=px(14))
     header.pack(fill="x")
-    tk.Label(header, text="CanaryDefender", bg=DARK, fg="white", font=("Segoe UI", 16, "bold")).pack(side="left")
-    tk.Label(header, text="Solo para laboratorio", bg=DARK, fg="#B9C6D4", font=font).pack(side="right")
+    tk.Label(header, image=root.logo, bg=CARD).pack(side="left")
+    who = tk.Frame(header, bg=CARD)
+    who.pack(side="right")
+    tk.Label(who, text=PROJECT, bg=CARD, fg=INK, font=("Segoe UI", 13, "bold")).pack(anchor="e")
+    tk.Label(who, text=AUTHOR, bg=CARD, fg=MUTED, font=("Segoe UI", 11)).pack(anchor="e")
+    stripe = tk.Frame(root, bg=BRAND_RED, height=px(4))
+    stripe.pack(fill="x")
+    tk.Frame(stripe, bg=BRAND_YELLOW).place(relx=0.5, relwidth=0.5, relheight=1)
+
+    title = tk.Frame(root, bg=BG)
+    title.pack(fill="x", padx=px(20), pady=(px(14), 0))
+    tk.Label(title, text="CanaryDefender", bg=BG, fg=INK, font=("Segoe UI", 17, "bold")).pack(side="left")
+    tk.Label(title, text="Detección de ransomware con archivos señuelo", bg=BG, fg=MUTED,
+             font=font).pack(side="left", padx=px(12), pady=(px(6), 0))
+    tk.Label(title, text="Solo para laboratorio", bg=BG, fg=MUTED, font=font).pack(side="right", pady=(px(6), 0))
 
     tabs = ttk.Notebook(root)
-    tabs.pack(fill="both", expand=True, padx=px(18), pady=px(16))
+    tabs.pack(fill="both", expand=True, padx=px(18), pady=(px(12), px(16)))
     guard = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
     decrypt = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
     tabs.add(guard, text="Protección")
@@ -1058,7 +1083,7 @@ def run_window(autostart: bool = False):
     kill_btn.pack(side="right")
     use_btn = ttk.Button(row, text="Usar sus claves", state="disabled")
     use_btn.pack(side="right", padx=px(10))
-    frame, threat_table = table(guard, 5, (("hora", "Hora", 80, False), ("pid", "PID", 70, False),
+    frame, threat_table = table(guard, 5 if height >= px(740) else 3, (("hora", "Hora", 80, False), ("pid", "PID", 70, False),
                                            ("programa", "Programa", 330, True), ("estado", "Estado", 230, False)))
     frame.pack(fill="x")
     ttk.Label(guard, text="Registro", style="Head.TLabel").pack(anchor="w", pady=(px(16), px(6)))
@@ -1179,7 +1204,7 @@ def run_window(autostart: bool = False):
     restore_btn.pack(side="left", padx=px(10))
     result = tk.Label(line, bg=CARD, font=bold, anchor="w")
     result.pack(side="left", fill="x", expand=True, padx=px(6))
-    frame, key_table = table(decrypt, 4, (("n", "N.º", 60, False), ("clave", "Clave", 480, True),
+    frame, key_table = table(decrypt, 4 if height >= px(740) else 2, (("n", "N.º", 60, False), ("clave", "Clave", 480, True),
                                           ("resultado", "Resultado", 120, False)))
     key_table.tag_configure("ok", foreground=GREEN, font=bold)
     key_table.tag_configure("no", foreground=MUTED)
