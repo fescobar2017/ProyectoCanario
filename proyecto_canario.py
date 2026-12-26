@@ -19,6 +19,8 @@ Cambios respecto a v3.5:
 import os
 import re
 import html
+import json
+import platform
 import sys
 import time
 import queue
@@ -27,6 +29,9 @@ import hashlib
 import zipfile
 import threading
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 import winreg
 from ctypes import wintypes as w
 from datetime import datetime, timezone
@@ -39,6 +44,7 @@ import recursos
 # ----------------------------------------------------------------------------
 BASE_DIR = r"C:\CanaryDefender"
 LOG_FILE = os.path.join(BASE_DIR, "edr_audit.log")
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")     # contiene el enlace secreto: no subir al repositorio
 
 PROJECT = "Proyecto de Título"     # textos del encabezado de la ventana
 AUTHOR = "Francisco Escobar"
@@ -254,6 +260,7 @@ TOUCHED = {}                     # (pid, creacion) -> set(canarios)
 FAIL_COUNT = {}                  # pid -> intentos fallidos (para no inundar el log)
 DUMP_QUEUE = queue.Queue()
 UI_EVENTS = queue.Queue()        # avisos para la ventana: (tipo, datos...)
+NOTIFY_QUEUE = queue.Queue()     # mensajes por enviar, en orden
 DEVICE_MAP = {}
 
 RE_DATA = re.compile(r"<Data Name=(?:'([^']+)'|\"([^\"]+)\")>([^<]*)</Data>")
@@ -325,6 +332,117 @@ def alert_user(pid: int, path: str, canary: str):
         )
     except Exception as e:
         log(f"[!] Popup: {e!r}")
+
+
+# ----------------------------------------------------------------------------
+# Notificaciones por Google Chat o Discord
+# ----------------------------------------------------------------------------
+def protect_base_dir():
+    """Volcados, claves y configuracion son sensibles: solo SYSTEM y Administradores."""
+    os.makedirs(BASE_DIR, exist_ok=True)
+    run_cmd(["icacls", BASE_DIR, "/inheritance:r", "/grant:r",
+             "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"], "icacls BASE_DIR")
+
+
+def load_config() -> dict:
+    config = {"notificar": False, "enlace": ""}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        config["notificar"] = data.get("notificar") is True
+        config["enlace"] = str(data.get("enlace") or "")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError) as e:
+        log(f"[!] No se pudo leer la configuracion: {e!r}")
+    return config
+
+
+def save_config(config: dict):
+    protect_base_dir()
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def webhook_service(url: str) -> str:
+    """Nombre del servicio, o "" si el enlace no es un webhook de Google Chat o Discord."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or ""
+    except ValueError:
+        return ""
+    if u.scheme != "https":
+        return ""
+    if host == "chat.googleapis.com" and re.fullmatch(r"/v1/spaces/[^/]+/messages", u.path) and "token=" in u.query:
+        return "Google Chat"
+    if host in ("discord.com", "discordapp.com") and u.path.startswith("/api/webhooks/"):
+        return "Discord"
+    return ""
+
+
+def send_message(url: str, text: str):
+    """Envia un mensaje o lanza RuntimeError con el motivo. Nunca incluye el enlace en el error."""
+    service = webhook_service(url)
+    if not service:
+        raise RuntimeError("el enlace no es un webhook de Google Chat o Discord")
+    body = {"content": text, "allowed_mentions": {"parse": []}} if service == "Discord" else {"text": text}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+        "Content-Type": "application/json; charset=UTF-8", "User-Agent": "CanaryDefender/4"})
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except urllib.error.HTTPError as e:
+        hint = ", revisa el enlace" if e.code in (400, 401, 403, 404) else ""
+        raise RuntimeError(f"error {e.code} de {service}{hint}") from None
+    except (OSError, ValueError):
+        raise RuntimeError(f"sin conexión con {service}") from None
+
+
+def notify(text: str):
+    """Encola el mensaje: lo envia otro hilo, en orden, para no demorar la deteccion."""
+    NOTIFY_QUEUE.put(text)
+    with STATE_LOCK:
+        if not any(t.name == "notificacion" for t in threading.enumerate()):
+            threading.Thread(target=notify_worker, name="notificacion", daemon=True).start()
+
+
+def notify_worker():
+    while True:
+        text = NOTIFY_QUEUE.get()
+        try:
+            config = load_config()
+            if not config["notificar"]:
+                continue
+            error = ""
+            for wait in (0, 3, 10):
+                time.sleep(wait)
+                try:
+                    send_message(config["enlace"], text)
+                    log("[+] Notificacion enviada.")
+                    break
+                except RuntimeError as e:
+                    error = e
+            else:
+                log(f"[!] Notificacion no enviada: {error}")
+        except Exception as e:
+            log(f"[!] Notificacion: {type(e).__name__}")
+
+
+def threat_message(pid: int, path: str, canary: str) -> str:
+    return (f"🚨 *Posible ransomware detenido*\n"
+            f"Equipo: {platform.node()}\n"
+            f"Fecha: {datetime.now().strftime('%d-%m-%Y %H:%M:%S')}\n"
+            f"Programa: `{path}` (PID {pid})\n"
+            f"Señuelo afectado: `{canary}`\n"
+            "Estado: suspendido, analizando su memoria")
+
+
+def analysis_message(pid: int, keys: str) -> str:
+    result = ("🔑 Se encontraron posibles claves. Pruébalas en la pestaña Descifrar archivos." if keys
+              else "No se encontraron claves en su memoria.")
+    return f"🔎 *Análisis terminado* en {platform.node()} (PID {pid})\n{result}"
 
 
 # ----------------------------------------------------------------------------
@@ -513,10 +631,7 @@ def add_user_canaries():
 
 
 def setup_environment(canary_mb: int):
-    os.makedirs(BASE_DIR, exist_ok=True)
-    # Los volcados contienen memoria sensible: solo SYSTEM y Administradores.
-    run_cmd(["icacls", BASE_DIR, "/inheritance:r", "/grant:r",
-             "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"], "icacls BASE_DIR")
+    protect_base_dir()
 
     for d in CANARY_DIRS:
         os.makedirs(d, exist_ok=True)
@@ -712,6 +827,7 @@ def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
 
     UI_EVENTS.put(("amenaza", pid, info, [(p, pid_create_time(p)) for p in tree]))
     DUMP_QUEUE.put((pid, tree, info))
+    notify(threat_message(pid, info, canary))
     if POPUP:       # en otro hilo: el aviso no debe demorar la siguiente deteccion
         threading.Thread(target=alert_user, args=(pid, info, canary), daemon=True).start()
 
@@ -807,6 +923,8 @@ def dump_worker():
             log(f"[!] dump_worker: {e!r}")
         finally:
             UI_EVENTS.put(("analizado", root_pid, keys))
+            if DUMP_ON_DETECT:
+                notify(analysis_message(root_pid, keys))
             DUMP_QUEUE.task_done()
 
 
@@ -1005,6 +1123,8 @@ def run_window(autostart: bool = False):
                      lightcolor=color, darkcolor=color)
         st.map(f"{name}.TButton", background=[("disabled", "#C3CBD4"), ("active", hover)],
                foreground=[("disabled", "white")], bordercolor=[("disabled", "#C3CBD4")])
+    st.configure("Card.TCheckbutton", background=CARD, font=bold, indicatorsize=px(14), padding=(0, px(4)))
+    st.map("Card.TCheckbutton", background=[("active", CARD)])
     st.configure("TEntry", padding=px(6), fieldbackground="white")
     st.configure("Treeview", rowheight=px(26), fieldbackground="white", background="white", borderwidth=0)
     st.configure("Treeview.Heading", font=bold, background="#EDF1F5", relief="flat", padding=px(5))
@@ -1060,6 +1180,8 @@ def run_window(autostart: bool = False):
     decrypt = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
     tabs.add(guard, text="Protección")
     tabs.add(decrypt, text="Descifrar archivos")
+    alerts = ttk.Frame(tabs, style="Card.TFrame", padding=px(18))
+    tabs.add(alerts, text="Notificaciones")
 
     # --- Proteccion ---------------------------------------------------------
     agent = {"thread": None, "stop": threading.Event(), "active": False}
@@ -1283,6 +1405,79 @@ def run_window(autostart: bool = False):
 
     tabs.bind("<<NotebookTabChanged>>", on_tab)
 
+    # --- Notificaciones -----------------------------------------------------
+    config = load_config()
+    enabled_var = tk.BooleanVar(value=config["notificar"])
+    url_var = tk.StringVar(value=config["enlace"])
+
+    ttk.Label(alerts, text="Avisos por Google Chat o Discord", style="Head.TLabel").pack(anchor="w")
+    ttk.Label(alerts, style="Muted.TLabel", text="Recibe un mensaje cuando se detenga un programa y otro cuando "
+              "termine su análisis.").pack(anchor="w", pady=(0, px(10)))
+    ttk.Checkbutton(alerts, text="Enviar notificaciones", variable=enabled_var,
+                    style="Card.TCheckbutton").pack(anchor="w", pady=(0, px(10)))
+    ttk.Label(alerts, text="Enlace del webhook", style="Head.TLabel").pack(anchor="w", pady=(0, px(4)))
+    line = ttk.Frame(alerts, style="Card.TFrame")
+    line.pack(fill="x", pady=(0, px(12)))
+    show_btn = ttk.Button(line, text="Mostrar", width=9)
+    show_btn.pack(side="right", padx=(px(8), 0))
+    url_entry = ttk.Entry(line, textvariable=url_var, show="•")
+    url_entry.pack(side="left", fill="x", expand=True)
+    line = ttk.Frame(alerts, style="Card.TFrame")
+    line.pack(fill="x")
+    save_btn = ttk.Button(line, text="Guardar", style="Green.TButton")
+    save_btn.pack(side="left")
+    send_btn = ttk.Button(line, text="Enviar prueba")
+    send_btn.pack(side="left", padx=px(10))
+    alert_result = tk.Label(line, bg=CARD, font=bold, anchor="w")
+    alert_result.pack(side="left", fill="x", expand=True, padx=px(6))
+    ttk.Label(alerts, text="Cómo obtener el enlace en Google Chat", style="Head.TLabel").pack(
+        anchor="w", pady=(px(24), px(4)))
+    ttk.Label(alerts, style="Muted.TLabel", justify="left", text=(
+        "1. Abre Google Chat en el navegador y entra al espacio donde quieres los avisos.\n"
+        "2. Haz clic en el nombre del espacio y elige Apps e integraciones.\n"
+        "3. Elige Webhooks, escribe un nombre, por ejemplo CanaryDefender, y guarda.\n"
+        "4. Copia el enlace y pégalo aquí.\n\n"
+        "Se necesita una cuenta de Google Workspace. En Discord: Ajustes del canal, Integraciones, Webhooks.\n"
+        "El enlace es secreto: quien lo tenga puede publicar en tu espacio.")).pack(anchor="w")
+
+    def on_show():
+        hidden = bool(url_entry.cget("show"))
+        url_entry.configure(show="" if hidden else "•")
+        show_btn.configure(text="Ocultar" if hidden else "Mostrar")
+
+    def on_save():
+        url = url_var.get().strip()
+        if (url or enabled_var.get()) and not webhook_service(url):
+            alert_result.configure(text="Pega un enlace de webhook válido.", fg=RED)
+            return
+        try:
+            save_config({"notificar": enabled_var.get(), "enlace": url})
+        except OSError as e:
+            alert_result.configure(text=f"No se pudo guardar: {e.strerror}", fg=RED)
+            return
+        alert_result.configure(text="Guardado. Notificaciones activadas." if enabled_var.get()
+                               else "Guardado. Notificaciones desactivadas.", fg=GREEN)
+
+    def on_send():
+        url = url_var.get().strip()
+        if not webhook_service(url):
+            alert_result.configure(text="Pega un enlace de webhook válido.", fg=RED)
+            return
+        send_btn.configure(state="disabled")
+        alert_result.configure(text="Enviando…", fg=AMBER)
+
+        def job():
+            try:
+                send_message(url, f"✅ Prueba de CanaryDefender desde {platform.node()}. No se detectó ninguna amenaza.")
+                UI_EVENTS.put(("aviso", f"Prueba enviada a {webhook_service(url)}.", True))
+            except Exception as e:
+                UI_EVENTS.put(("aviso", f"No se envió: {e}.", False))
+        threading.Thread(target=job, daemon=True).start()
+
+    show_btn.configure(command=on_show)
+    save_btn.configure(command=on_save)
+    send_btn.configure(command=on_send)
+
     # --- Avisos de los hilos ------------------------------------------------
     def handle(kind, *data):
         if kind == "texto":
@@ -1334,6 +1529,9 @@ def run_window(autostart: bool = False):
                              else "No se encontraron claves en el volcado.", fg=GREEN if data[0] else RED)
         elif kind == "resultado":
             result.configure(text=data[0], fg=GREEN if data[1] else RED)
+        elif kind == "aviso":
+            send_btn.configure(state="normal")
+            alert_result.configure(text=data[0], fg=GREEN if data[1] else RED)
         elif kind == "libre":
             for b in (test_btn, *inputs):
                 b.configure(state="normal")

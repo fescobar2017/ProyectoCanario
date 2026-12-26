@@ -77,6 +77,16 @@ Esa ventana de PowerShell debería quedar suspendida y aparecer en **Programas d
 
 El programa comprueba las claves con un archivo de formato conocido, como los señuelos `.docx`. No sobrescribe archivos existentes ni borra los `.ecc`.
 
+### Notificaciones
+
+En la pestaña **Notificaciones** puedes recibir un aviso en Google Chat o Discord cuando se detenga un programa:
+
+1. Crea un webhook en tu espacio de Google Chat (**Apps e integraciones → Webhooks**; requiere Google Workspace) o en tu canal de Discord.
+2. Pega el enlace, marca **Enviar notificaciones** y haz clic en **Guardar**.
+3. Comprueba que llegue con **Enviar prueba**.
+
+El mensaje incluye el nombre del equipo, la ruta del programa y el señuelo afectado. Nunca incluye las claves. El enlace es secreto y se guarda solo en el equipo, en `C:\CanaryDefender\config.json`.
+
 ### Por comandos (opcional)
 
 ```powershell
@@ -96,7 +106,7 @@ El programa comprueba las claves con un archivo de formato conocido, como los se
 | Detección | Suscripción al evento de seguridad 4663 con `EvtSubscribe` |
 | Identificación | PID y hora de creación del proceso, para no confundir un PID reutilizado |
 | Contención | `NtSuspendProcess` sobre el proceso y sus descendientes |
-| Alerta | `WTSSendMessage` en cada sesión activa |
+| Alerta | `WTSSendMessage` en cada sesión activa y, si se configura, un webhook de Google Chat o Discord |
 | Evidencia | `MiniDumpWriteDump` con la memoria completa |
 | Búsqueda de claves | Cadenas de 64 caracteres hexadecimales en ASCII y UTF-16 |
 | Restauración | AES-256-CBC con BCrypt. La clave es el SHA-256 de la semilla encontrada |
@@ -104,6 +114,7 @@ El programa comprueba las claves con un archivo de formato conocido, como los se
 Los resultados se guardan en `C:\CanaryDefender`, con acceso solo para `SYSTEM` y Administradores:
 
 - `edr_audit.log`: registro de actividad;
+- `config.json`: configuración de las notificaciones;
 - `Dump_PID_<pid>_<fecha>.dmp`: volcado de memoria;
 - `Recovered_Keys_PID_<pid>.txt`: claves candidatas.
 

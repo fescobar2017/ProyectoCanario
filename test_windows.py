@@ -66,6 +66,17 @@ def test_window(agent):
     print("[+] Ventana: OK")
 
 
+def test_webhook(agent):
+    """Solo acepta webhooks de los servicios admitidos. No envia nada."""
+    ok = agent.webhook_service
+    assert ok("https://chat.googleapis.com/v1/spaces/AAA/messages?key=x&token=y") == "Google Chat"
+    assert ok("https://discord.com/api/webhooks/1/abc") == "Discord"
+    for bad in ("", "http://chat.googleapis.com/v1/spaces/A/messages?token=y", "https://chat.googleapis.com.evil.com/v1",
+                "https://example.com/api/webhooks/1/abc", "https://chat.google.com/room/AAA"):
+        assert not ok(bad), bad
+    print("[+] Webhooks: OK")
+
+
 def main(cmd):
     test_restore(cmd)
 
@@ -77,6 +88,7 @@ def main(cmd):
         print("[+] Carpetas de usuario:", agent.user_folders())
         print("[+] Agente: carga OK")
         test_window(agent)
+        test_webhook(agent)
         exe = os.path.join("dist", "CanaryDefender.exe")
         if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar
             test_restore([exe, "--descifrar"])
