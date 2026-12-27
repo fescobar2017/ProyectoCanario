@@ -80,6 +80,70 @@ def test_background(agent):
     print("[+] Inicio con Windows: OK")
 
 
+def test_formats():
+    """Reconoce extensiones agregadas y no cuenta dos veces un archivo renombrado."""
+    import incidentes
+    with tempfile.TemporaryDirectory() as t:
+        for name in ("a.docx.WNCRY", "b.pdf.wncry", "c.xlsx.ecc", "d.docx", "e.docx.lnk", "@Please_Read_Me@.txt"):
+            open(os.path.join(t, name), "wb").close()
+        found = incidentes.encrypted_formats(t)
+    assert dict(found) == {"wncry": 2, "ecc": 1}, found
+    assert incidentes.FAMILIES["wncry"] == "WannaCry"
+    files, notes = incidentes.classify([(1, 9, 100, 0x100, "a.docx.WNCRYT"), (1, 9, 101, 0x2000, "a.docx.WNCRY"),
+                                        (2, 9, 101, 0x100, "@Please_Read_Me@.txt")], 99, 200)
+    assert files == [(9, 100, "a.docx.WNCRY")] and len(notes) == 1, (files, notes)
+    print("[+] Formatos: OK")
+
+
+def fake_wannacry(folder: str, dump: str, with_prime: bool = True):
+    """Archivos con el formato de WannaCry, cifrados con una clave propia, y un volcado que contiene un primo."""
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    private = rsa.generate_private_key(65537, 2048)
+    numbers = private.private_numbers()
+    n = numbers.public_numbers.n
+    with open(os.path.join(folder, "00000000.pky"), "wb") as f:
+        f.write(bytes.fromhex("0602000000a40000") + b"RSA1" + struct.pack("<II", 2048, 65537) + n.to_bytes(256, "little"))
+    for name, content in (("a.docx", DOCX), ("b.txt", b"hola"), ("vacio.txt", b"")):
+        key = os.urandom(16)
+        enc = Cipher(algorithms.AES(key), modes.CBC(bytes(16))).encryptor()
+        body = enc.update(content.ljust(-(-len(content) // 16) * 16, b"\0")) + enc.finalize()
+        wrapped = private.public_key().encrypt(key, padding.PKCS1v15())[::-1]       # CryptoAPI invierte los bytes
+        with open(os.path.join(folder, name + ".WNCRY"), "wb") as f:
+            f.write(b"WANACRY!" + struct.pack("<I", 256) + wrapped + struct.pack("<IQ", 4, len(content)) + body)
+    base = 32 + 12 + 16 + 3                 # memoria desalineada a proposito
+    head = b"MDMP" + struct.pack("<III", 0, 1, 32) + bytes(16) + struct.pack("<III", 9, 16, 44) + struct.pack("<QQ", 1, base)
+    prime = numbers.p.to_bytes(128, "little") if with_prime else b""
+    with open(dump, "wb") as f:
+        f.write(head.ljust(base, b"\0") + os.urandom(200000) + prime + os.urandom(100000))
+
+
+def test_wannacry():
+    """Reconstruye la clave desde la memoria y descifra. Sin la clave en memoria, no escribe nada."""
+    import wannacry
+    with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as other:
+        dump = os.path.join(other, "d.dmp")
+        fake_wannacry(t, dump)
+        n, _ = wannacry.load_key_file(os.path.join(t, "00000000.pky"))
+        hit = wannacry.find_prime(dump, [n])
+        assert hit, "no se encontro el primo en el volcado"
+        key = wannacry.PrivateKey(*hit)
+        key.save(other)
+        assert wannacry.load_saved(other)[0].n == n
+        with open(os.path.join(t, "b.txt"), "wb") as f:
+            f.write(b"COPIA PREVIA")
+        assert wannacry.restore_directory(key, t)
+        assert read(os.path.join(t, "a.docx")) == DOCX and read(os.path.join(t, "b.txt")) == b"COPIA PREVIA"
+        assert read(os.path.join(t, "b.restaurado.txt")) == b"hola" and read(os.path.join(t, "vacio.txt")) == b""
+    with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as other:
+        dump = os.path.join(other, "d.dmp")
+        fake_wannacry(t, dump, with_prime=False)
+        n, _ = wannacry.load_key_file(os.path.join(t, "00000000.pky"))
+        assert wannacry.find_prime(dump, [n]) is None
+        assert not wannacry.restore_directory(key, t), "acepto la clave de otro equipo"
+        assert not os.path.exists(os.path.join(t, "a.docx"))
+    print("[+] WannaCry: OK")
+
+
 def test_report(agent):
     """Evidencia real de Windows y generacion del informe en PDF."""
     import time
@@ -138,6 +202,7 @@ def test_webhook(agent):
 
 def main(cmd):
     test_restore(cmd)
+    test_formats()
 
     if sys.platform == "win32":
         import proyecto_canario as agent    # carga las DLL y sus firmas; main() no se ejecuta
@@ -150,6 +215,7 @@ def main(cmd):
         test_background(agent)
         test_webhook(agent)
         test_report(agent)
+        test_wannacry()
         exe = os.path.join("dist", "CanaryDefender.exe")
         if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar
             test_restore([exe, "--descifrar"])

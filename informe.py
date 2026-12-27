@@ -6,6 +6,7 @@ import base64
 from collections import Counter
 from datetime import datetime
 
+import incidentes
 import recursos
 
 WIDTH, HEIGHT, MARGIN = 612, 792, 57        # carta, en puntos
@@ -42,14 +43,6 @@ WIDTHS = {
     ),
 }
 WIDTHS = {k: [int(n) for n in v.split()] for k, v in WIDTHS.items()}
-
-# Extensiones usadas por familias conocidas. Por si solas no permiten confirmar ninguna.
-FAMILIES = {
-    "ecc": "TeslaCrypt (primeras versiones)", "ezz": "TeslaCrypt", "exx": "TeslaCrypt",
-    "locky": "Locky", "zepto": "Locky", "odin": "Locky", "wncry": "WannaCry", "wcry": "WannaCry",
-    "cerber": "Cerber", "ryk": "Ryuk", "lockbit": "LockBit", "akira": "Akira", "conti": "Conti",
-    "djvu": "STOP/Djvu", "phobos": "Phobos", "dharma": "Dharma", "hive": "Hive",
-}
 
 
 def encode(text: str) -> bytes:
@@ -304,7 +297,8 @@ def build(inc: dict, path: str, project: str, author: str):
         events.append((inc["analisis"], f"Termina el análisis de memoria: {plural(n_keys, 'posible clave', 'posibles claves')}",
                        measured, False))
     if inc.get("clave_hora"):
-        events.append((inc["clave_hora"], f"Se verifica la clave correcta (candidata {inc['clave_n']})", measured, False))
+        events.append((inc["clave_hora"], f"Se verifica la clave correcta (candidata {inc['clave_n']})" if inc.get("clave_n")
+                       else "Se recupera la clave privada RSA desde la memoria", measured, False))
     for item in inc["restauraciones"]:
         events.append((item["hora"], f"Se restauran {item['ok']} de {item['total']} archivos en {item['carpeta']}",
                        measured, False))
@@ -350,7 +344,7 @@ def build(inc: dict, path: str, project: str, author: str):
 
     # 4
     r.heading("4. Identificación del ransomware", 90)
-    family = FAMILIES.get(ext)
+    family = incidentes.FAMILIES.get(ext)
     r.paragraph(f"Resultado: extensión compatible con {family}. Confianza baja." if family
                 else "Resultado: familia no identificada.", "F2")
     notes = ev.get("notas", [])
@@ -428,7 +422,9 @@ def build(inc: dict, path: str, project: str, author: str):
     if restored:
         advice.append("Comprobar que los archivos restaurados abran correctamente.")
     elif total:
-        advice.append("Restaurar los archivos afectados desde un respaldo, o probar las claves encontradas.")
+        advice.append("Restaurar los archivos afectados desde un respaldo, o probar las claves encontradas." if ext in ("ecc", "wncry")
+                      else f"Restaurar los archivos desde un respaldo: la aplicación no descifra .{ext}. Conviene revisar si "
+                      "existe un descifrador público en nomoreransom.org.")
     advice.append("Volver a un snapshot o instalación limpia antes de usar el equipo.")
     for n, item in enumerate(advice, 1):
         r.paragraph(f"{n}. {item}")

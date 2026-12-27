@@ -11,9 +11,11 @@ import time
 import struct
 import ctypes
 import hashlib
+import shutil
 import platform
 import threading
 import subprocess
+from collections import Counter
 from ctypes import wintypes as w
 
 LOCK = threading.RLock()
@@ -23,7 +25,26 @@ MAX_FILES = 5000                # archivos que se guardan por incidente; el tota
 DOC_EXTS = set("doc docx xls xlsx ppt pptx pdf txt csv rtf odt ods odp jpg jpeg png gif bmp zip rar 7z "
                "mp3 mp4 avi db sql json xml html psd dwg".split())
 HARMLESS_EXTS = set("lnk tmp temp bak old part partial crdownload download url".split()) | DOC_EXTS
+KEY_FILES = ("00000000.pky", "00000000.dky")      # claves que WannaCry deja en el disco
 NOTE_RE = re.compile(r"(readme|read_me|decrypt|recover|restore|rescate|recuperar|ransom|how_to|howto|help_)", re.I)
+
+# Extensiones usadas por familias conocidas. Por si solas no permiten confirmar ninguna.
+FAMILIES = {ext: family for family, exts in {
+    "TeslaCrypt (primeras versiones)": "ecc",
+    "TeslaCrypt": "ezz exx xyz zzz aaa abc ccc vvv xxx ttt micro",
+    "WannaCry": "wncry wcry wncryt wnry",
+    "Locky": "locky zepto odin thor aesir osiris",
+    "Cerber": "cerber cerber2 cerber3",
+    "LockBit": "lockbit abcd",
+    "STOP/Djvu": "djvu djvus djvuu",
+    "Dharma": "dharma wallet",
+    "Avos": "avos avos2",
+    "Black Basta": "basta",
+    "Babuk": "babyk babuk",
+    "Ryuk": "ryk", "Akira": "akira", "Conti": "conti", "Phobos": "phobos", "Hive": "hive", "Play": "play",
+    "Medusa": "medusa", "Royal": "royal", "Rhysida": "rhysida", "BianLian": "bianlian", "Cuba": "cuba",
+    "Makop": "makop",
+}.items() for ext in exts.split()}
 
 REASON_CREATE, REASON_RENAMED = 0x100, 0x2000
 NO_WINDOW = 0x08000000
@@ -143,18 +164,35 @@ def parse_usn(data: bytes) -> list:
     return out
 
 
+def added_extension(name: str) -> str:
+    """"informe.docx.ecc" -> "ecc". "" si no parece un documento con una extension agregada."""
+    stem, _, ext = name.rpartition(".")
+    base, _, kind = stem.rpartition(".")
+    ext = ext.lower()
+    return ext if base and kind.lower() in DOC_EXTS and ext not in HARMLESS_EXTS else ""
+
+
+def encrypted_formats(folder: str) -> Counter:
+    """Extensiones agregadas a documentos dentro de una carpeta, con su cantidad."""
+    found = Counter(added_extension(n) for _, _, names in os.walk(folder) for n in names)
+    del found[""]
+    return found
+
+
 def classify(records: list, start: float, end: float):
     """Separa, dentro del periodo del ataque, los archivos cifrados y las posibles notas de rescate."""
     encrypted, notes = {}, {}
     for frn, parent, stamp, _, name in records:
         if not start <= stamp <= end:
             continue
-        stem, _, ext = name.rpartition(".")
-        ext = ext.lower()
-        base, _, kind = stem.rpartition(".")
-        if base and kind.lower() in DOC_EXTS and ext not in HARMLESS_EXTS:
-            encrypted.setdefault((frn, name), (parent, stamp, name))
-        elif ext in ("txt", "html", "hta") and NOTE_RE.search(name):
+        ext = added_extension(name)
+        if ext:
+            # Un archivo puede cambiar de nombre varias veces (.WNCRYT y luego .WNCRY): se cuenta una vez,
+            # con su primera hora y su ultimo nombre.
+            encrypted[frn] = (parent, encrypted.get(frn, (0, stamp))[1], name)
+            continue
+        ext = name.rpartition(".")[2].lower()
+        if ext in ("txt", "html", "hta") and NOTE_RE.search(name):
             notes.setdefault((parent, name), (parent, stamp, name))
     return list(encrypted.values()), list(notes.values())
 
@@ -199,7 +237,7 @@ def _folder(k, volume, file_id: int) -> str:
 
 
 def scan_volume(k, drive: str, start: float, end: float):
-    """Lee el USN Journal de una unidad. Devuelve (cifrados, notas, completo)."""
+    """Lee el USN Journal de una unidad. Devuelve (cifrados, notas, llaves, completo)."""
     volume = k.CreateFileW(f"\\\\.\\{drive}", 0x80000000, 7, None, 3, 0x02000000, None)
     if volume in (None, ctypes.c_void_p(-1).value):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -227,14 +265,15 @@ def scan_volume(k, drive: str, start: float, end: float):
             return [os.path.join(folders[parent], name), stamp]
 
         encrypted, notes = classify(records, start, end)
-        return [full(x) for x in encrypted], [full(x) for x in notes], complete
+        keys = {(parent, name): (parent, stamp, name) for _, parent, stamp, _, name in records if name.lower() in KEY_FILES}
+        return [full(x) for x in encrypted], [full(x) for x in notes], [full(x)[0] for x in keys.values()], complete
     finally:
         k.CloseHandle(volume)
 
 
 def scan_changes(start: float, end: float) -> dict:
     """Archivos cifrados y notas en todas las unidades NTFS locales, con el estado de cada fuente."""
-    k, result = _kernel32(), {"archivos": [], "notas": [], "fuentes": []}
+    k, result = _kernel32(), {"archivos": [], "notas": [], "fuentes": [], "llaves": []}
     for i in range(26):
         if not k.GetLogicalDrives() >> i & 1:
             continue
@@ -248,9 +287,10 @@ def scan_changes(start: float, end: float) -> dict:
             result["fuentes"].append([drive, f"no compatible ({fs.value})"])
             continue
         try:
-            files, notes, complete = scan_volume(k, drive, start, end)
+            files, notes, keys, complete = scan_volume(k, drive, start, end)
             result["archivos"] += files
             result["notas"] += notes
+            result["llaves"] += keys
             result["fuentes"].append([drive, "completo" if complete else "incompleto"])
         except OSError as e:
             reason = {1179: "desactivado", 1178: "eliminandose", 1181: "sobrescrito durante la lectura"}
@@ -259,15 +299,27 @@ def scan_changes(start: float, end: float) -> dict:
     return result
 
 
+def keep_key_files(base: str, incident_id: str, paths: list) -> list:
+    """Copia las claves de WannaCry junto al incidente: sirven aunque despues se limpie el equipo."""
+    kept = []
+    for path in dict.fromkeys(os.path.normcase(p) for p in paths):
+        if os.path.isfile(path) and os.path.getsize(path) < 4096:
+            target = os.path.join(base, "incidentes", f"{incident_id}_{len(kept)}_{os.path.basename(path)}")
+            shutil.copyfile(path, target)
+            kept.append(target)
+    return kept
+
+
 def collect(path: str, start: float, end: float) -> dict:
     """Reune la evidencia. Cada dato es independiente: si uno falla, los demas se conservan."""
-    changes = {"archivos": [], "notas": [], "fuentes": []}
+    changes = {"archivos": [], "notas": [], "fuentes": [], "llaves": []}
     try:
         changes = scan_changes(start, end)                      # primero: el registro se sobrescribe
     except Exception as e:
         changes["fuentes"].append(["Todas", f"no disponible: {e}"])
     data = {"total_archivos": len(changes["archivos"]), "archivos": changes["archivos"][:MAX_FILES],
             "notas": changes["notas"][:20], "fuentes": changes["fuentes"],
+            "llaves": changes["llaves"] + [os.path.join(os.path.dirname(path), n) for n in KEY_FILES],
             "descarga": download_origin(path), "sha256": "", "tamano": 0, "llegada": 0}
     try:
         info = os.stat(path)

@@ -43,6 +43,7 @@ import canary_scripts_restore_all_ecc as restaurador
 import incidentes
 import informe
 import recursos
+import wannacry
 
 # ----------------------------------------------------------------------------
 # CONFIGURACION
@@ -843,6 +844,11 @@ def update_incident(incident_id: str, **data):
 def collect_evidence(incident_id: str, pid: int, path: str, start: float, end: float):
     try:
         evidence = incidentes.collect(path, start, end)
+        try:
+            evidence["llaves"] = incidentes.keep_key_files(BASE_DIR, incident_id, evidence["llaves"])
+        except OSError as e:
+            evidence["llaves"] = []
+            log(f"[!] No se pudieron copiar las claves del ransomware: {e!r}")
         update_incident(incident_id, evidencia=evidence, usuario=process_user(pid), padre=describe_parent(pid))
         log(f"[+] Evidencia guardada en {incident_id}: {evidence['total_archivos']} archivo(s) cifrado(s) detectado(s)")
     except Exception as e:
@@ -1708,7 +1714,7 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
 
     def pick_keys():
         p = filedialog.askopenfilename(parent=root, title="Archivo de claves", initialdir=BASE_DIR,
-                                       filetypes=[("Archivos de claves", "*.txt")])
+                                       filetypes=[("Archivos de claves", "*.txt *.pky *.dky")])
         if p:
             key_var.set(os.path.normpath(p))
 
@@ -1732,7 +1738,7 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
 
     inputs = field("1. Claves", "Elige un archivo de claves o pega una clave de 64 caracteres.", key_var,
                    (("Elegir archivo…", pick_keys), ("Buscar en un volcado…", pick_dump)))
-    inputs += field("2. Carpeta", "La carpeta que contiene los archivos .ecc.", folder_var,
+    inputs += field("2. Carpeta", "La carpeta con los archivos cifrados. Formatos compatibles: .ecc y .WNCRY.", folder_var,
                     (("Elegir carpeta…", pick_folder),))
     line = ttk.Frame(decrypt, style="Card.TFrame")
     line.pack(fill="x", pady=(0, px(12)))
@@ -1775,20 +1781,98 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
                 UI_EVENTS.put(("libre",))
         threading.Thread(target=runner, name="descifrado", daemon=True).start()
 
+    def explain_format(formats):
+        """No hay archivos compatibles: las claves no se pueden probar, que es distinto a que no sirvan."""
+        if not formats:
+            print("[-] No hay archivos .ecc ni .WNCRY en la carpeta. No se probo ninguna clave.")
+            UI_EVENTS.put(("resultado", "No hay archivos cifrados compatibles aquí.", False))
+            return
+        for ext, count in formats.most_common(5):
+            print(f"[*] {count} archivo(s) .{ext}: extensión "
+                  + (f"compatible con {incidentes.FAMILIES[ext]}" if ext in incidentes.FAMILIES else "no reconocida"))
+        print("[-] No se probó ninguna clave: esta versión solo descifra .ecc y .WNCRY.\n"
+              "    Restaura desde un respaldo o revisa si existe un descifrador público en nomoreransom.org.")
+        ext = formats.most_common(1)[0][0]
+        family = f" ({incidentes.FAMILIES[ext]})" if ext in incidentes.FAMILIES else ""
+        UI_EVENTS.put(("resultado", f"Formato .{ext}{family} no compatible.", False))
+
+    def test_wannacry(chosen: str, folder: str, files: list):
+        """Usa una clave ya recuperada o la busca en los volcados guardados."""
+        def accept(key, incident_id=""):
+            UI_EVENTS.put(("prueba", 1, f"Clave RSA de WannaCry {key.name}", True))
+            key.save(BASE_DIR)
+            if incident_id:
+                update_incident(incident_id, clave_hora=time.time(), clave_n=0)
+            UI_EVENTS.put(("correcta", {"clave": key, "incidente": incident_id}, folder))
+
+        print(f"[*] {len(files)} archivo(s) .WNCRY. Se buscará la clave privada de WannaCry.")
+        history = incidentes.recent(BASE_DIR)
+        for key in wannacry.load_saved(BASE_DIR):
+            if wannacry.matches(key, files):
+                print("[+] Clave recuperada anteriormente.")
+                accept(key, next((i["id"] for i in history if i.get("clave_hora") and i.get("clave_n") == 0), ""))
+                return
+        paths = [chosen] if chosen.lower().endswith((".pky", ".dky")) else []
+        paths += [os.path.join(r, n) for r, _, names in os.walk(folder) for n in names if n.lower() in incidentes.KEY_FILES]
+        for inc in history:
+            paths += (inc.get("evidencia") or {}).get("llaves", [])
+            paths += [os.path.join(os.path.dirname(inc["programa"]), n) for n in incidentes.KEY_FILES]
+        moduli = []
+        for path in dict.fromkeys(paths):
+            try:
+                loaded = wannacry.load_key_file(path)
+            except OSError:
+                continue
+            if loaded and loaded[1] and wannacry.matches(wannacry.PrivateKey(*loaded), files):
+                print(f"[+] Clave privada encontrada en {path}")
+                accept(wannacry.PrivateKey(*loaded))
+                return
+            if loaded and loaded[0] not in moduli:
+                print(f"[*] Clave pública: {path}")
+                moduli.append(loaded[0])
+        if not moduli:
+            print("[-] Falta 00000000.pky, la clave pública que WannaCry deja en su carpeta.\n"
+                  "    Búscala en la máquina atacada y elígela en el paso 1.")
+            UI_EVENTS.put(("resultado", "Falta el archivo 00000000.pky.", False))
+            return
+        dumps = {i["volcado"]: i["id"] for i in history if i.get("volcado") and os.path.isfile(i["volcado"])}
+        for name in sorted(os.listdir(BASE_DIR), reverse=True):
+            if name.startswith("Dump_PID_") and name.endswith(".dmp"):
+                dumps.setdefault(os.path.join(BASE_DIR, name), "")
+        for dump, incident_id in list(dumps.items())[:10]:
+            print(f"[*] Buscando la clave en {dump}. Puede tardar varios minutos.")
+            hit = wannacry.find_prime(dump, moduli)
+            if hit and wannacry.matches(wannacry.PrivateKey(*hit), files):
+                print("[+] Clave privada reconstruida desde la memoria.")
+                accept(wannacry.PrivateKey(*hit), incident_id)
+                return
+        print("[-] La clave no está en los volcados guardados.\n"
+              "    Windows suele borrarla de la memoria en versiones recientes. Restaura desde un respaldo.")
+        UI_EVENTS.put(("resultado", "La clave de WannaCry no está en la memoria." if dumps
+                       else "No hay volcados de memoria para analizar.", False))
+
     def on_test():
         key, folder = key_var.get().strip().strip('"'), folder_var.get().strip().strip('"')
         is_key = bool(re.fullmatch(r"[0-9A-Fa-f]{64}", key))
-        if not is_key and not os.path.isfile(key):
-            result.configure(text="Elige un archivo de claves o pega una clave válida.", fg=RED)
-            return
         if not os.path.isdir(folder):
-            result.configure(text="Elige la carpeta con los archivos .ecc.", fg=RED)
+            result.configure(text="Elige la carpeta con los archivos cifrados.", fg=RED)
             return
         key_table.delete(*key_table.get_children())
         forget_key()
 
         def job():
-            seeds = [key.lower()] if is_key else restaurador.load_seeds(key)
+            formats = incidentes.encrypted_formats(folder)
+            if not formats["ecc"]:
+                files = wannacry.encrypted_files(folder)
+                if files:
+                    test_wannacry(key, folder, files)
+                else:
+                    explain_format(formats)
+                return
+            if not is_key and not os.path.isfile(key):
+                UI_EVENTS.put(("resultado", "Elige un archivo de claves o pega una clave válida.", False))
+                return
+            seeds = [key.lower()] if is_key else restaurador.load_seeds(key) if key.lower().endswith(".txt") else []
             if not seeds:
                 UI_EVENTS.put(("resultado", "El archivo no contiene claves.", False))
                 return
@@ -1816,11 +1900,20 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     def on_restore():
         seed, folder = found["seed"], found["folder"]
         if not seed or not messagebox.askyesno(
-                "Descifrar archivos", f"¿Descifrar los archivos .ecc de esta carpeta?\n\n{folder}\n\n"
-                "Los .ecc no se borran y no se sobrescribe ningún archivo."):
+                "Descifrar archivos", f"¿Descifrar los archivos de esta carpeta?\n\n{folder}\n\n"
+                "Los archivos cifrados no se borran y no se sobrescribe ningún archivo."):
             return
 
         def job():
+            if isinstance(seed, dict):          # WannaCry
+                def record_wannacry(done, total):
+                    if done and seed["incidente"]:
+                        incidentes.add_restore(BASE_DIR, seed["incidente"], folder, done, total)
+                ok = wannacry.restore_directory(seed["clave"], folder, on_done=record_wannacry)
+                UI_EVENTS.put(("resultado", "Archivos descifrados. Revisa el detalle." if ok
+                               else "No se descifró ningún archivo.", ok))
+                return
+
             def record(done, total):
                 for inc in incidents_with(seed) if done else []:
                     incidentes.add_restore(BASE_DIR, inc["id"], folder, done, total)

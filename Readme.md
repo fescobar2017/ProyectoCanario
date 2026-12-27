@@ -55,6 +55,7 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 | `canary_scripts_restore_all_ecc.py` | Prueba las claves encontradas y restaura archivos `.ecc` | Incluido en `CanaryDefender.exe` |
 | `incidentes.py` | Guarda cada incidente y reúne la evidencia | Incluido en `CanaryDefender.exe` |
 | `informe.py` | Genera el informe en PDF | Incluido en `CanaryDefender.exe` |
+| `wannacry.py` | Busca en la memoria la clave de WannaCry y descifra `.WNCRY` | Incluido en `CanaryDefender.exe` |
 | `recursos.py` | Logo e icono de la ventana | Incluido en `CanaryDefender.exe` |
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
@@ -113,10 +114,20 @@ Los incidentes se guardan en `C:\CanaryDefender\incidentes` y siguen en la lista
 
 1. En **Programas detenidos**, haz clic en **Usar sus claves**, o abre la pestaña **Descifrar archivos** y elige un archivo de claves. También puedes pegar una clave de 64 caracteres o buscar claves en un volcado `.dmp`.
 2. Elige la carpeta con los `.ecc`.
-3. Haz clic en **Probar claves**. La tabla muestra cuál sirve; esta prueba no escribe nada.
+3. Haz clic en **Probar claves**. Si los archivos son de una familia no compatible, la aplicación lo indica. La tabla muestra cuál sirve; esta prueba no escribe nada.
 4. Si hay una clave correcta, haz clic en **Descifrar archivos**.
 
 El programa comprueba las claves con un archivo de formato conocido, como los señuelos `.docx`. No sobrescribe archivos existentes ni borra los `.ecc`.
+
+### Descifrar archivos de WannaCry (experimental)
+
+Elige la carpeta con los `.WNCRY` y haz clic en **Probar claves**. No hace falta elegir un archivo de claves:
+
+1. La aplicación usa la clave pública `00000000.pky`, que WannaCry deja en su carpeta. La copia automáticamente al detectar el ataque; si falta, se puede elegir a mano.
+2. Busca en los volcados guardados uno de los dos números primos que forman la clave privada. Puede tardar varios minutos.
+3. Si lo encuentra, reconstruye la clave privada y permite descifrar los archivos.
+
+**No siempre funciona.** Depende de que Windows no haya borrado esos números de la memoria, algo habitual en versiones recientes.
 
 ### Notificaciones
 
@@ -252,13 +263,22 @@ Se ejecutan en Windows con cada versión. El código está en `test_windows.py` 
 | Segundo plano | Crea el icono junto al reloj, evita abrir el programa dos veces y crea y borra la tarea de inicio |
 | Notificaciones | Acepta solo enlaces de Google Chat y Discord. No envía mensajes |
 | Evidencia | Lee el origen de descarga, el hash, la firma, el usuario y el proceso padre. Busca los archivos cifrados en el USN Journal, si está disponible |
+| Formatos | Reconoce extensiones agregadas, como `.ecc` o `.WNCRY`, y no cuenta dos veces un archivo renombrado |
+| WannaCry | Con archivos y un volcado de prueba, reconstruye la clave, descifra y rechaza la clave de otro equipo |
 | Informe | Genera el PDF de un incidente de prueba |
 
 La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se validan en la máquina virtual.
 
 ### En la máquina virtual
 
-Con una muestra de TeslaCrypt se completó el ciclo: detección, suspensión, obtención de la clave y descifrado. Las mediciones repetidas se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
+| Familia | Contención del cifrado | Recuperación |
+|---|---|---|
+| TeslaCrypt | Lograda | Lograda: se obtuvo la clave y se descifraron los archivos |
+| WannaCry | Lograda | No lograda con la versión v4.1.8. El descifrado experimental se agregó después y está pendiente de probar |
+
+En WannaCry se detuvo el cifrado. No se evaluó si también se detuvo su propagación por la red.
+
+ Las mediciones repetidas se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
 
 | Métrica | Cómo se mide | Resultado |
 |---|---|---|
@@ -277,7 +297,7 @@ CanaryDefender no reconoce familias: reacciona cuando un programa modifica o bor
 
 | Tipo de ataque | Efectividad esperada | Por qué |
 |---|---|---|
-| Cifra los archivos recorriendo carpetas | **Alta** | Tarde o temprano toca un señuelo. **Probado con TeslaCrypt** |
+| Cifra los archivos recorriendo carpetas | **Alta** | Tarde o temprano toca un señuelo. **Probado con TeslaCrypt y WannaCry** |
 | Borra o sobrescribe archivos (*wiper*) | **Alta** | Borrar o modificar un señuelo también lo activa |
 | Usa PowerShell o scripts para cifrar | **Alta** | Se suspende el proceso que modifica el señuelo, aunque el programa sea legítimo |
 | Cifra muy rápido, con varios hilos o solo una parte de cada archivo | **Media** | Lo detecta igual, pero puede cifrar más archivos antes |
@@ -288,7 +308,7 @@ CanaryDefender no reconoce familias: reacciona cuando un programa modifica o bor
 | Solo bloquea la pantalla | **Ninguna** | No toca archivos |
 | Roba información sin cifrar | **Ninguna** | Con la configuración inicial, leer un señuelo no activa la detección |
 
-Solo el caso de TeslaCrypt está probado. Los demás niveles son una **estimación según el diseño** del prototipo, no resultados medidos.
+Solo TeslaCrypt y WannaCry están probados. Los demás niveles son una **estimación según el diseño** del prototipo, no resultados medidos.
 
 ### Recuperación según el tipo de clave
 
@@ -296,9 +316,10 @@ Solo el caso de TeslaCrypt está probado. Los demás niveles son una **estimaci�
 |---|---|---|
 | Una misma clave para todos los archivos, visible en memoria como texto | **Lograda en laboratorio** | TeslaCrypt (`.ecc`) |
 | Una misma clave, guardada en memoria en formato binario | No disponible en esta versión | |
-| Una clave por archivo, protegida con la clave pública del atacante | Poco probable | WannaCry, LockBit, Akira |
+| Una clave por archivo, protegida con una clave RSA creada en el equipo | Experimental: solo si los primos de esa clave siguen en memoria | WannaCry (`.WNCRY`) |
+| Una clave por archivo, protegida directamente con la clave pública del atacante | Poco probable | LockBit, Akira |
 
-**Detener no asegura encontrar la clave.** La clave privada del atacante nunca pasa por el equipo, y el volcado podría contener, a lo más, las claves de los archivos que se estaban cifrando. Además, el prototipo solo restaura el formato `.ecc`. En los demás casos, su aporte es **limitar el daño**: lo que no alcanzó a cifrarse se conserva, y el resto se recupera desde un respaldo.
+**Detener no asegura encontrar la clave.** La clave privada del atacante nunca pasa por el equipo, y el volcado podría contener, a lo más, las claves de los archivos que se estaban cifrando. Además, el prototipo solo restaura los formatos `.ecc` y `.WNCRY`. En los demás casos, su aporte es **limitar el daño**: lo que no alcanzó a cifrarse se conserva, y el resto se recupera desde un respaldo.
 
 ### Cómo se mide la efectividad
 
@@ -316,7 +337,7 @@ Los resultados se publican en la sección [Pruebas](#pruebas) a medida que se co
 
 - No restaura archivos cifrados con una clave distinta para cada uno. En ese caso solo contiene el ataque.
 - No encuentra claves guardadas en bytes crudos, algo habitual en ransomware real.
-- La restauración solo funciona con el formato `.ecc` usado en el laboratorio.
+- La restauración solo funciona con los formatos `.ecc` usado en el laboratorio y `.WNCRY`.
 - El informe no detecta archivos cifrados sin cambiar de nombre y los atribuye al programa por hora y extensión.
 - La detección ocurre cuando se toca un señuelo, por lo que pueden cifrarse archivos antes.
 - Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
