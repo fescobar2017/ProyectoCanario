@@ -68,6 +68,13 @@ Add-Content "C:\Users\Public\Documents\!00_trampa_control.docx" "prueba"
 
 Esa ventana de PowerShell debería quedar suspendida y aparecer en **Programas detenidos**. Cuando termine el análisis de su memoria, puedes cerrarla con **Terminar programa**.
 
+### Segundo plano
+
+- Al cerrar la ventana con la **X**, el programa queda junto al reloj y la protección sigue activa.
+- Haz clic en el icono para volver a abrirla. Si no lo ves, búscalo en la flecha **^** de la barra de tareas.
+- Para cerrarlo por completo, haz clic derecho en el icono y elige **Salir**.
+- Marca **Iniciar con Windows** para que se abra protegiendo al iniciar sesión. Se crea la tarea programada `CanaryDefender` y una copia del programa en `C:\Program Files\CanaryDefender`. Al desmarcarla, se quitan.
+
 ### Descifrar archivos
 
 1. En **Programas detenidos**, haz clic en **Usar sus claves**, o abre la pestaña **Descifrar archivos** y elige un archivo de claves. También puedes pegar una clave de 64 caracteres o buscar claves en un volcado `.dmp`.
@@ -95,7 +102,7 @@ El mensaje incluye el nombre del equipo, la ruta del programa y el señuelo afec
 .\CanaryDefender.exe --descifrar C:\CanaryDefender\Recovered_Keys_PID_1234.txt C:\carpeta_prueba
 ```
 
-`--proteger` abre la ventana e inicia la protección de inmediato.
+`--proteger` abre la ventana e inicia la protección de inmediato. `--segundo-plano` hace lo mismo, pero lo deja junto al reloj.
 
 ## Cómo funciona
 
@@ -148,10 +155,8 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 - Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
 - Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.
 - Los usuarios creados después de iniciar el agente no tienen señuelos hasta que se reinicie.
-- El agente solo funciona mientras la ventana está abierta. El repositorio no incluye una versión como servicio de Windows ni un instalador.
+- La protección funciona solo con la sesión iniciada y mientras el programa esté abierto o junto al reloj. El repositorio no incluye una versión como servicio de Windows ni un instalador.
 
 ## Seguridad de las evidencias
 
 Los volcados y las claves candidatas pueden contener información sensible. No los subas al repositorio.
-
-https://chat.googleapis.com/v1/spaces/AAQAuGpS9mg/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=Up0Cs6doq56eboIzG61GJBXoFZN-9VtcNQgnqXOHqVY

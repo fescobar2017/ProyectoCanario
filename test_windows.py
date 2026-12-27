@@ -66,6 +66,20 @@ def test_window(agent):
     print("[+] Ventana: OK")
 
 
+def test_background(agent):
+    """Icono junto al reloj, instancia unica y tarea de inicio (la crea y la borra)."""
+    tray = agent.TrayIcon()
+    assert tray.ready.wait(10) and tray.hwnd, "no se pudo crear el icono"
+    assert tray.icon, "no se pudo cargar la imagen del icono"
+    print("[+] Icono junto al reloj: OK, visible =", tray.visible)
+    tray.close()
+    assert agent.single_instance() and agent.single_instance() is None, "se abriria dos veces"
+    name = "CanaryDefenderPrueba"
+    assert agent.create_logon_task(sys.executable, name) and agent.task_exists(name), "no se creo la tarea"
+    assert agent.delete_logon_task(name) and not agent.task_exists(name), "no se borro la tarea"
+    print("[+] Inicio con Windows: OK")
+
+
 def test_webhook(agent):
     """Solo acepta webhooks de los servicios admitidos. No envia nada."""
     ok = agent.webhook_service
@@ -88,6 +102,7 @@ def main(cmd):
         print("[+] Carpetas de usuario:", agent.user_folders())
         print("[+] Agente: carga OK")
         test_window(agent)
+        test_background(agent)
         test_webhook(agent)
         exe = os.path.join("dist", "CanaryDefender.exe")
         if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar

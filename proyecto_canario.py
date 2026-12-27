@@ -20,6 +20,9 @@ import os
 import re
 import html
 import json
+import base64
+import filecmp
+import shutil
 import platform
 import sys
 import time
@@ -48,6 +51,10 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")     # contiene el enlace sec
 
 PROJECT = "Proyecto de Título"     # textos del encabezado de la ventana
 AUTHOR = "Francisco Escobar"
+
+# Inicio con Windows: la tarea corre como administrador, asi que usa una copia en una carpeta protegida.
+TASK_NAME = "CanaryDefender"
+INSTALLED_EXE = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "CanaryDefender", "CanaryDefender.exe")
 
 HARDEN = False          # BreakOnTermination + DACL extremo (si el agente cae => BSOD)
 AUTO_KILL = False       # False: deja el arbol suspendido y solo alerta
@@ -1079,7 +1086,253 @@ def newest_key_file() -> str:
     return max(files, key=os.path.getmtime, default="")
 
 
-def run_window(autostart: bool = False):
+# ----------------------------------------------------------------------------
+# Inicio con Windows (tarea programada: no pide permisos en cada inicio)
+# ----------------------------------------------------------------------------
+def task_exists(name: str = TASK_NAME) -> bool:
+    try:
+        return subprocess.run(["schtasks", "/Query", "/TN", name], capture_output=True, stdin=subprocess.DEVNULL,
+                              creationflags=NO_WINDOW, timeout=30).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def create_logon_task(exe: str, name: str = TASK_NAME) -> bool:
+    """Crea la tarea con XML: schtasks por si solo la detendria a las 72 horas o al usar bateria."""
+    user = html.escape(f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ.get('USERNAME', '')}")
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{html.escape(exe)}</Command>
+    <Arguments>--segundo-plano</Arguments></Exec></Actions>
+</Task>"""
+    protect_base_dir()
+    path = os.path.join(BASE_DIR, "tarea.xml")
+    with open(path, "w", encoding="utf-16") as f:
+        f.write(xml)
+    try:
+        return run_cmd(["schtasks", "/Create", "/F", "/TN", name, "/XML", path], "crear tarea de inicio")
+    finally:
+        os.remove(path)
+
+
+def delete_logon_task(name: str = TASK_NAME) -> bool:
+    return run_cmd(["schtasks", "/Delete", "/F", "/TN", name], "quitar tarea de inicio")
+
+
+def running_installed() -> bool:
+    return os.path.normcase(os.path.abspath(sys.executable)) == os.path.normcase(INSTALLED_EXE)
+
+
+def install_copy():
+    """Copia este .exe a Archivos de programa, si no es ya el mismo."""
+    if running_installed() or (os.path.exists(INSTALLED_EXE)
+                               and filecmp.cmp(sys.executable, INSTALLED_EXE, shallow=False)):
+        return
+    os.makedirs(os.path.dirname(INSTALLED_EXE), exist_ok=True)
+    shutil.copyfile(sys.executable, INSTALLED_EXE + ".nuevo")
+    os.replace(INSTALLED_EXE + ".nuevo", INSTALLED_EXE)
+    log(f"[+] Copia para el inicio con Windows actualizada: {INSTALLED_EXE}")
+
+
+def set_autostart(enable: bool):
+    """Activa o quita el inicio con Windows. Lanza RuntimeError con el motivo si no puede."""
+    if enable:
+        if not getattr(sys, "frozen", False):
+            raise RuntimeError("solo disponible en CanaryDefender.exe")
+        try:
+            install_copy()
+        except OSError as e:
+            raise RuntimeError(f"no se pudo copiar el programa: {e.strerror}") from None
+        if not create_logon_task(INSTALLED_EXE):
+            raise RuntimeError("no se pudo crear la tarea, revisa el registro")
+    else:
+        if task_exists() and not delete_logon_task():
+            raise RuntimeError("no se pudo quitar la tarea, revisa el registro")
+        if not running_installed():
+            shutil.rmtree(os.path.dirname(INSTALLED_EXE), ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------
+# Icono junto al reloj
+# ----------------------------------------------------------------------------
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", w.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE), ("hIcon", w.HANDLE),
+                ("hCursor", w.HANDLE), ("hbrBackground", w.HANDLE), ("lpszMenuName", w.LPCWSTR),
+                ("lpszClassName", w.LPCWSTR)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                ("uCallbackMessage", w.UINT), ("hIcon", w.HANDLE), ("szTip", w.WCHAR * 128),
+                ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                ("uVersion", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                ("guidItem", w.DWORD * 4), ("hBalloonIcon", w.HANDLE)]
+
+
+class TrayIcon:
+    """Icono con menu. Corre en su propio hilo y avisa a la ventana por UI_EVENTS."""
+    WM_DESTROY, WM_CLOSE, WM_TIMER, WM_CALLBACK = 0x0002, 0x0010, 0x0113, 0x8001
+    ADD, MODIFY, DELETE = 0, 1, 2
+
+    def __init__(self):
+        self.hwnd, self.visible, self.active, self.icon = None, False, False, None
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="bandeja", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self._create()
+        except Exception as e:
+            log(f"[!] No se pudo crear el icono junto al reloj: {e!r}")
+            return
+        finally:
+            self.ready.set()
+        msg = w.MSG()
+        while self.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self.user32.TranslateMessage(ctypes.byref(msg))
+            self.user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _create(self):
+        u = self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        for name, res, args in (
+                ("RegisterClassW", w.ATOM, [ctypes.POINTER(WNDCLASSW)]),
+                ("CreateWindowExW", w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD] + [ctypes.c_int] * 4
+                 + [w.HWND, w.HANDLE, w.HINSTANCE, w.LPVOID]),
+                ("DefWindowProcW", ctypes.c_ssize_t, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+                ("GetMessageW", ctypes.c_int, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
+                ("TranslateMessage", w.BOOL, [ctypes.POINTER(w.MSG)]),
+                ("DispatchMessageW", ctypes.c_ssize_t, [ctypes.POINTER(w.MSG)]),
+                ("PostMessageW", w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+                ("DestroyWindow", w.BOOL, [w.HWND]),
+                ("PostQuitMessage", None, [ctypes.c_int]),
+                ("RegisterWindowMessageW", w.UINT, [w.LPCWSTR]),
+                ("ChangeWindowMessageFilterEx", w.BOOL, [w.HWND, w.UINT, w.DWORD, w.LPVOID]),
+                ("SetTimer", ctypes.c_size_t, [w.HWND, ctypes.c_size_t, w.UINT, w.LPVOID]),
+                ("KillTimer", w.BOOL, [w.HWND, ctypes.c_size_t]),
+                ("CreateIconFromResourceEx", w.HANDLE, [ctypes.c_char_p, w.DWORD, w.BOOL, w.DWORD,
+                                                        ctypes.c_int, ctypes.c_int, w.UINT]),
+                ("LoadIconW", w.HANDLE, [w.HINSTANCE, w.LPVOID]),
+                ("CreatePopupMenu", w.HANDLE, []),
+                ("AppendMenuW", w.BOOL, [w.HANDLE, w.UINT, ctypes.c_size_t, w.LPCWSTR]),
+                ("SetMenuDefaultItem", w.BOOL, [w.HANDLE, w.UINT, w.UINT]),
+                ("TrackPopupMenu", ctypes.c_int, [w.HANDLE, w.UINT] + [ctypes.c_int] * 3 + [w.HWND, w.LPVOID]),
+                ("DestroyMenu", w.BOOL, [w.HANDLE]),
+                ("GetCursorPos", w.BOOL, [ctypes.POINTER(w.POINT)]),
+                ("SetForegroundWindow", w.BOOL, [w.HWND])):
+            fn = getattr(u, name)
+            fn.restype, fn.argtypes = res, args
+        self.shell32.Shell_NotifyIconW.restype = w.BOOL
+        self.shell32.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+
+        png = base64.b64decode(recursos.ICON)
+        self.icon = (u.CreateIconFromResourceEx(png, len(png), True, 0x00030000, 0, 0, 0)
+                     or u.LoadIconW(None, 32518))       # IDI_SHIELD
+        self.proc = WNDPROC(self._on_message)           # la referencia evita que se libere
+        cls = WNDCLASSW(lpfnWndProc=self.proc, lpszClassName=f"CanaryDefenderBandeja{id(self)}")
+        self.taskbar_created = u.RegisterWindowMessageW("TaskbarCreated")
+        if not u.RegisterClassW(ctypes.byref(cls)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.hwnd = u.CreateWindowExW(0, cls.lpszClassName, "CanaryDefender", 0, 0, 0, 0, 0, None, None, None, None)
+        if not self.hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        for message in (self.taskbar_created, self.WM_CALLBACK):    # el Explorador corre sin privilegios
+            u.ChangeWindowMessageFilterEx(self.hwnd, message, 1, None)
+        self._add()
+
+    def _add(self):
+        """Al iniciar sesion la barra de tareas puede no estar lista: reintenta cada 2 segundos."""
+        self.visible = self._send(self.ADD)
+        if self.visible:
+            self.user32.KillTimer(self.hwnd, 1)
+        else:
+            self.user32.SetTimer(self.hwnd, 1, 2000, None)
+
+    def _send(self, action: int, title: str = "", text: str = "") -> bool:
+        data = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1, uFlags=0x7,
+                               uCallbackMessage=self.WM_CALLBACK, hIcon=self.icon)
+        data.szTip = "CanaryDefender: protección " + ("activa" if self.active else "detenida")
+        if text:
+            data.uFlags |= 0x10
+            data.szInfoTitle, data.szInfo, data.dwInfoFlags = title[:63], text[:255], 1
+        return bool(self.shell32.Shell_NotifyIconW(action, ctypes.byref(data)))
+
+    def _on_message(self, hwnd, message, wparam, lparam):
+        if message == self.WM_CALLBACK:
+            if lparam in (0x0202, 0x0405):              # clic izquierdo o clic en el aviso
+                UI_EVENTS.put(("bandeja", "abrir"))
+            elif lparam == 0x0205:                      # clic derecho
+                self._menu(hwnd)
+            return 0
+        if message == self.taskbar_created or message == self.WM_TIMER:
+            self._add()
+            return 0
+        if message == self.WM_DESTROY:
+            self.visible = False
+            self._send(self.DELETE)
+            self.user32.PostQuitMessage(0)
+            return 0
+        return self.user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _menu(self, hwnd):
+        u, menu, pos = self.user32, self.user32.CreatePopupMenu(), w.POINT()
+        u.AppendMenuW(menu, 0, 1, "Abrir CanaryDefender")
+        u.AppendMenuW(menu, 0, 2, "Detener protección" if self.active else "Iniciar protección")
+        u.AppendMenuW(menu, 0x800, 0, None)
+        u.AppendMenuW(menu, 0, 3, "Salir")
+        u.SetMenuDefaultItem(menu, 1, 0)
+        u.GetCursorPos(ctypes.byref(pos))
+        u.SetForegroundWindow(hwnd)                     # sin esto el menu no se cierra al hacer clic fuera
+        choice = u.TrackPopupMenu(menu, 0x182, pos.x, pos.y, 0, hwnd, None)
+        u.PostMessageW(hwnd, 0, 0, 0)
+        u.DestroyMenu(menu)
+        if choice:
+            UI_EVENTS.put(("bandeja", {1: "abrir", 2: "alternar", 3: "salir"}[choice]))
+
+    def set_active(self, active: bool):
+        self.active = active
+        if self.visible:
+            self._send(self.MODIFY)
+
+    def message(self, title: str, text: str):
+        if self.visible:
+            self._send(self.MODIFY, title, text)
+
+    def close(self):
+        self.ready.wait(5)
+        if self.hwnd:
+            self.user32.PostMessageW(self.hwnd, self.WM_CLOSE, 0, 0)
+            self.thread.join(3)         # que alcance a quitar el icono
+
+
+def single_instance(show: bool = True):
+    """Devuelve un evento si es la primera ventana, o None si ya hay una (y le pide mostrarse)."""
+    kernel32.CreateEventW.restype = w.HANDLE
+    kernel32.CreateEventW.argtypes = [w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR]
+    kernel32.SetEvent.argtypes = [w.HANDLE]
+    kernel32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    ctypes.set_last_error(0)
+    event = kernel32.CreateEventW(None, False, False, "Local\\CanaryDefenderMostrar")
+    if ctypes.get_last_error() != 183:                  # ERROR_ALREADY_EXISTS
+        return event
+    if show:
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        kernel32.SetEvent(event)
+    return None
+
+
+def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
@@ -1089,6 +1342,8 @@ def run_window(autostart: bool = False):
 
     ctypes.windll.shcore.SetProcessDpiAwareness(1)      # texto nitido en pantallas con escala
     root = tk.Tk()
+    if hidden:
+        root.withdraw()
     root.title("CanaryDefender")
     scale = max(1.0, root.winfo_fpixels("1i") / 96)
 
@@ -1197,9 +1452,17 @@ def run_window(autostart: bool = False):
     status.pack(fill="x")
     detail = ttk.Label(top, style="Muted.TLabel")
     detail.pack(fill="x", pady=(px(2), 0))
+    row = ttk.Frame(guard, style="Card.TFrame")
+    row.pack(fill="x", pady=(px(10), 0))
+    startup_var = tk.BooleanVar(value=False)
+    startup_box = ttk.Checkbutton(row, text="Iniciar con Windows", variable=startup_var, state="disabled",
+                                  style="Card.TCheckbutton")
+    startup_box.pack(side="left")
+    startup_note = ttk.Label(row, style="Muted.TLabel")
+    startup_note.pack(side="left", fill="x", expand=True, padx=px(10))
 
     row = ttk.Frame(guard, style="Card.TFrame")
-    row.pack(fill="x", pady=(px(18), px(6)))
+    row.pack(fill="x", pady=(px(12), px(6)))
     ttk.Label(row, text="Programas detenidos", style="Head.TLabel").pack(side="left")
     kill_btn = ttk.Button(row, text="Terminar programa", style="Red.TButton", state="disabled")
     kill_btn.pack(side="right")
@@ -1224,6 +1487,7 @@ def run_window(autostart: bool = False):
         status.configure(text=text, fg=color)
         detail.configure(text=info)
         toggle.configure(text=button, style=style, state="disabled" if state == "wait" else "normal")
+        tray.set_active(state == "on")
 
     def agent_thread():
         try:
@@ -1241,6 +1505,28 @@ def run_window(autostart: bool = False):
         agent["thread"] = threading.Thread(target=agent_thread, name="agente", daemon=True)
         show_state("wait")
         agent["thread"].start()
+
+    STARTUP_NOTES = {True: "Se abrirá junto al reloj, con la protección activa.",
+                     False: "Hay que abrir el programa para estar protegido."}
+
+    def startup_job(change=None):
+        """change: True o False para cambiarlo, None para solo consultar el estado."""
+        error = ""
+        try:
+            if change is not None:
+                set_autostart(change)
+            elif getattr(sys, "frozen", False) and task_exists():
+                install_copy()          # si se abrio una version nueva, el inicio tambien la usa
+        except (RuntimeError, OSError) as e:
+            error = str(e)
+        UI_EVENTS.put(("inicio", task_exists(), error))
+
+    def on_startup():
+        startup_box.configure(state="disabled")
+        startup_note.configure(text="Guardando…")
+        threading.Thread(target=startup_job, args=(startup_var.get(),), daemon=True).start()
+
+    startup_box.configure(command=on_startup)
 
     def selected_threat():
         sel = threat_table.selection()
@@ -1505,6 +1791,7 @@ def run_window(autostart: bool = False):
             threats[item] = {"pid": pid, "tree": tree, "keys": "", "ready": False}
             threat_table.selection_set(item)
             tabs.select(guard)
+            show_window()
         elif kind == "analizado":
             for item, t in threats.items():
                 if t["pid"] == data[0] and not t["ready"]:
@@ -1529,6 +1816,17 @@ def run_window(autostart: bool = False):
                              else "No se encontraron claves en el volcado.", fg=GREEN if data[0] else RED)
         elif kind == "resultado":
             result.configure(text=data[0], fg=GREEN if data[1] else RED)
+        elif kind == "bandeja":
+            if data[0] == "abrir":
+                show_window()
+            elif data[0] == "alternar":
+                toggle.invoke()
+            else:
+                root.after_idle(quit_app)
+        elif kind == "inicio":
+            startup_var.set(data[0])
+            startup_box.configure(state="normal")
+            startup_note.configure(text=f"No se pudo: {data[1]}." if data[1] else STARTUP_NOTES[data[0]])
         elif kind == "aviso":
             send_btn.configure(state="normal")
             alert_result.configure(text=data[0], fg=GREEN if data[1] else RED)
@@ -1543,13 +1841,40 @@ def run_window(autostart: bool = False):
                 handle(*UI_EVENTS.get_nowait())
         except queue.Empty:
             pass
+        if show_event and kernel32.WaitForSingleObject(show_event, 0) == 0:
+            show_window()               # abrieron el programa otra vez
         root.after(100, poll)
 
+    window = {"told": False, "asking": False}
+
+    def show_window():
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
     def on_close():
+        """La X esconde la ventana junto al reloj. Si no hay icono, cierra: no debe quedar inaccesible."""
+        if not tray.visible:
+            quit_app()
+            return
+        root.withdraw()
+        if not window["told"]:
+            window["told"] = True
+            tray.message("CanaryDefender sigue abierto",
+                         ("La protección continúa activa. " if agent["active"] else "La protección está detenida. ")
+                         + "Para cerrarlo, haz clic derecho en este icono y elige Salir.")
+
+    def quit_app():
+        if window["asking"]:
+            return
         t = agent["thread"]
         if t and t.is_alive():
-            if not messagebox.askyesno("Cerrar CanaryDefender", "La protección está activa.\n\n"
-                                       "¿Detenerla y cerrar el programa?"):
+            window["asking"] = True
+            show_window()
+            sure = messagebox.askyesno("Salir de CanaryDefender", "La protección está activa.\n\n"
+                                       "¿Detenerla y cerrar el programa?")
+            window["asking"] = False
+            if not sure:
                 return
             agent["stop"].set()
             t.join(timeout=10)          # con HARDEN, salir sin revertir provoca una pantalla azul
@@ -1557,11 +1882,16 @@ def run_window(autostart: bool = False):
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     sys.stdout = sys.stderr = UiStream()
+    tray = TrayIcon()
     show_state("off")
+    threading.Thread(target=startup_job, daemon=True).start()
     if autostart:
         on_toggle()
     poll()
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        tray.close()
 
 
 def test_alert():
@@ -1586,9 +1916,9 @@ def main():
     if args[:1] == ["--descifrar"]:     # no necesita ser administrador
         attach_console()
         sys.exit(restaurador.main(args[1:]))
-    if args not in ([], ["--proteger"], ["--probar-alerta"]):
+    if args not in ([], ["--proteger"], ["--segundo-plano"], ["--probar-alerta"]):
         attach_console()
-        print("Uso: CanaryDefender.exe [--proteger | --probar-alerta | --descifrar <CLAVES> <CARPETA>]")
+        print("Uso: CanaryDefender.exe [--proteger | --segundo-plano | --probar-alerta | --descifrar <CLAVES> <CARPETA>]")
         sys.exit(1)
     if not ctypes.windll.shell32.IsUserAnAdmin():
         ctypes.windll.user32.MessageBoxW(None, "Ejecuta el programa como administrador.", "CanaryDefender", 0x30)
@@ -1598,7 +1928,10 @@ def main():
         attach_console()
         test_alert()
     else:
-        run_window(autostart=args == ["--proteger"])
+        hidden = args == ["--segundo-plano"]
+        event = single_instance(show=not hidden)
+        if event:
+            run_window(autostart=bool(args), hidden=hidden, show_event=event)
 
 
 if __name__ == "__main__":
