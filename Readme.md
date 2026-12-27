@@ -153,3 +153,5 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 ## Seguridad de las evidencias
 
 Los volcados y las claves candidatas pueden contener información sensible. No los subas al repositorio.
+
+https://chat.googleapis.com/v1/spaces/AAQAuGpS9mg/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=Up0Cs6doq56eboIzG61GJBXoFZN-9VtcNQgnqXOHqVY
