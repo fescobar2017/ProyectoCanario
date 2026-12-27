@@ -80,6 +80,51 @@ def test_background(agent):
     print("[+] Inicio con Windows: OK")
 
 
+def test_report(agent):
+    """Evidencia real de Windows y generacion del informe en PDF."""
+    import time
+    import incidentes
+    import informe
+    with tempfile.TemporaryDirectory(dir=os.environ["SystemRoot"][:3]) as t:
+        start = time.time() - 1
+        for n in range(3):
+            path = os.path.join(t, f"documento{n}.docx")
+            with open(path, "wb") as f:
+                f.write(DOCX)
+            os.rename(path, path + ".ecc")
+        end = time.time() + 1
+        program = os.path.join(t, "simulador.exe")
+        with open(program, "wb") as f:
+            f.write(b"MZ prueba")
+        with open(program + ":Zone.Identifier", "w") as f:
+            f.write("[ZoneTransfer]\nZoneId=3\nHostUrl=https://ejemplo.com/simulador.exe\n")
+        ev = incidentes.collect(program, start, end)
+        print("[+] USN Journal:", ev["fuentes"], "| archivos:", ev["total_archivos"])
+        own = [p for p, _ in ev["archivos"] if os.path.basename(t).lower() in p.lower()]
+        if dict(ev["fuentes"]).get(program[:2].upper(), "") in ("completo", "incompleto"):
+            assert len(own) == 3, f"se esperaban 3 archivos cifrados: {ev['archivos'][:10]}"
+        else:
+            print("[!] El USN Journal no esta disponible en este equipo: no se comprobo la lista de archivos")
+        assert ev["descarga"]["url"] == "https://ejemplo.com/simulador.exe", ev["descarga"]
+        assert len(ev["sha256"]) == 64 and ev["firma"], ev["firma"]
+        assert "\\" in agent.process_user(os.getpid()), "no se pudo leer el usuario"
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        try:
+            assert f"(PID {os.getpid()})" in agent.describe_parent(child.pid), agent.describe_parent(child.pid)
+            assert child.pid in agent.get_descendant_pids(os.getpid())
+        finally:
+            child.communicate(b"\n")
+        i = incidentes.create(t, pid=1, programa=program, canario="c:\\!00_trampa_control.docx", inicio=start,
+                              evento=end - .1, suspension=end, arbol=[[1, start]], usuario=agent.process_user(os.getpid()))
+        incidentes.update(t, i, evidencia=ev)
+        pdf = os.path.join(t, "informe.pdf")
+        informe.build(incidentes.load(t, i), pdf, agent.PROJECT, agent.AUTHOR)
+        with open(pdf, "rb") as f:
+            data = f.read()
+        assert data.startswith(b"%PDF-1.4") and data.endswith(b"%%EOF\n")
+        print("[+] Informe: OK,", ev["firma"], "|", agent.process_user(os.getpid()))
+
+
 def test_webhook(agent):
     """Solo acepta webhooks de los servicios admitidos. No envia nada."""
     ok = agent.webhook_service
@@ -104,6 +149,7 @@ def main(cmd):
         test_window(agent)
         test_background(agent)
         test_webhook(agent)
+        test_report(agent)
         exe = os.path.join("dist", "CanaryDefender.exe")
         if os.path.exists(exe):             # el ejecutable unico tambien debe descifrar
             test_restore([exe, "--descifrar"])

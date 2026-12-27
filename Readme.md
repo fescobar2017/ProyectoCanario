@@ -33,6 +33,8 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 | `proyecto_canario.py` | Programa principal: ventana, agente, búsqueda de claves y descifrado | **`CanaryDefender.exe`** (incluye todo) |
 | `canary_scripts_buscar_key_dump.py` | Busca claves candidatas en un volcado `.dmp` | Solo desde el código fuente; la ventana incluye esta función |
 | `canary_scripts_restore_all_ecc.py` | Prueba las claves encontradas y restaura archivos `.ecc` | Incluido en `CanaryDefender.exe` |
+| `incidentes.py` | Guarda cada incidente y reúne la evidencia | Incluido en `CanaryDefender.exe` |
+| `informe.py` | Genera el informe en PDF | Incluido en `CanaryDefender.exe` |
 | `recursos.py` | Logo e icono de la ventana | Incluido en `CanaryDefender.exe` |
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
@@ -74,6 +76,17 @@ Esa ventana de PowerShell debería quedar suspendida y aparecer en **Programas d
 - Haz clic en el icono para volver a abrirla. Si no lo ves, búscalo en la flecha **^** de la barra de tareas.
 - Para cerrarlo por completo, haz clic derecho en el icono y elige **Salir**.
 - Marca **Iniciar con Windows** para que se abra protegiendo al iniciar sesión. Se crea la tarea programada `CanaryDefender` y una copia del programa en `C:\Program Files\CanaryDefender`. Al desmarcarla, se quitan.
+
+### Informe del incidente
+
+1. Selecciona el incidente en **Programas detenidos** y espera a que termine su análisis.
+2. Haz clic en **Generar informe** y elige dónde guardar el PDF.
+
+El informe incluye un resumen, la línea de tiempo, el origen y el hash del programa, los archivos cifrados, cómo se detuvo, la recuperación y sus límites. Se puede volver a generar después de restaurar archivos o terminar el programa. No incluye las claves.
+
+La lista de archivos cifrados sale del USN Journal de NTFS, sin recorrer el disco. Detecta archivos conocidos a los que se agregó una extensión, por ejemplo `informe.docx.ecc`.
+
+Los incidentes se guardan en `C:\CanaryDefender\incidentes` y siguen en la lista al volver a abrir el programa.
 
 ### Descifrar archivos
 
@@ -121,6 +134,7 @@ El mensaje incluye el nombre del equipo, la ruta del programa y el señuelo afec
 Los resultados se guardan en `C:\CanaryDefender`, con acceso solo para `SYSTEM` y Administradores:
 
 - `edr_audit.log`: registro de actividad;
+- `incidentes\INC-*.json`: datos de cada incidente;
 - `config.json`: configuración de las notificaciones;
 - `Dump_PID_<pid>_<fecha>.dmp`: volcado de memoria;
 - `Recovered_Keys_PID_<pid>.txt`: claves candidatas.
@@ -151,6 +165,7 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 - No restaura archivos cifrados con una clave distinta para cada uno. En ese caso solo contiene el ataque.
 - No encuentra claves guardadas en bytes crudos, algo habitual en ransomware real.
 - La restauración solo funciona con el formato `.ecc` usado en el laboratorio.
+- El informe no detecta archivos cifrados sin cambiar de nombre y los atribuye al programa por hora y extensión.
 - La detección ocurre cuando se toca un señuelo, por lo que pueden cifrarse archivos antes.
 - Editar, mover o borrar un señuelo desde un programa legítimo puede suspenderlo.
 - Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.

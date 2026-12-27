@@ -40,6 +40,8 @@ from ctypes import wintypes as w
 from datetime import datetime, timezone
 
 import canary_scripts_restore_all_ecc as restaurador
+import incidentes
+import informe
 import recursos
 
 # ----------------------------------------------------------------------------
@@ -754,21 +756,29 @@ def suspend_pid(pid: int, evt_ts: float = 0.0):
         kernel32.CloseHandle(h)
 
 
-def get_descendant_pids(root_pid: int):
-    children = {}
+def process_parents() -> dict:
+    """{pid: pid del padre} de todos los procesos."""
+    parents = {}
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snap in (None, INVALID_HANDLE):
-        return []
+        return {}
     entry = PROCESSENTRY32W()
     entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
     try:
         if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
             while True:
-                children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
                 if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
                     break
     finally:
         kernel32.CloseHandle(snap)
+    return parents
+
+
+def get_descendant_pids(root_pid: int):
+    children = {}
+    for child, parent in process_parents().items():
+        children.setdefault(parent, []).append(child)
     out, stack, seen = [], list(children.get(root_pid, [])), {root_pid}
     while stack:
         cur = stack.pop()
@@ -778,6 +788,67 @@ def get_descendant_pids(root_pid: int):
         out.append(cur)
         stack.extend(children.get(cur, []))
     return out
+
+
+def describe_parent(pid: int) -> str:
+    """Programa que inicio el proceso. Descarta un PID reutilizado: el padre debe ser mas antiguo."""
+    parent = process_parents().get(pid, 0)
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, parent) if parent else None
+    if not h:
+        return "El programa que lo inició ya no está abierto"
+    try:
+        if proc_create_time(h) > pid_create_time(pid):
+            return "El programa que lo inició ya no está abierto"
+        return f"{proc_path(h) or 'desconocido'} (PID {parent})"
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def process_user(pid: int) -> str:
+    """Cuenta que ejecuta el proceso, como EQUIPO\\usuario."""
+    advapi32.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
+    advapi32.LookupAccountSidW.argtypes = [w.LPCWSTR, ctypes.c_void_p, w.LPWSTR, ctypes.POINTER(w.DWORD), w.LPWSTR,
+                                           ctypes.POINTER(w.DWORD), ctypes.POINTER(ctypes.c_int)]
+    h, token = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid), w.HANDLE()
+    if not h:
+        return ""
+    try:
+        if not advapi32.OpenProcessToken(h, 0x0008, ctypes.byref(token)):       # TOKEN_QUERY
+            return ""
+        buf, got = ctypes.create_string_buffer(256), w.DWORD()
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        n1, n2, kind = w.DWORD(256), w.DWORD(256), ctypes.c_int()
+        ok = advapi32.GetTokenInformation(token, 1, buf, 256, ctypes.byref(got))
+        sid = ctypes.c_void_p.from_buffer(buf)          # TOKEN_USER empieza con el puntero al SID
+        if ok and advapi32.LookupAccountSidW(None, sid, name, ctypes.byref(n1), domain, ctypes.byref(n2),
+                                             ctypes.byref(kind)):
+            return f"{domain.value}\\{name.value}"
+        return ""
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        kernel32.CloseHandle(h)
+
+
+def update_incident(incident_id: str, **data):
+    """Un fallo al guardar no debe interrumpir la respuesta al ataque."""
+    if not incident_id:
+        return
+    try:
+        incidentes.update(BASE_DIR, incident_id, **data)
+    except (OSError, ValueError) as e:
+        log(f"[!] No se pudo actualizar {incident_id}: {e!r}")
+
+
+def collect_evidence(incident_id: str, pid: int, path: str, start: float, end: float):
+    try:
+        evidence = incidentes.collect(path, start, end)
+        update_incident(incident_id, evidencia=evidence, usuario=process_user(pid), padre=describe_parent(pid))
+        log(f"[+] Evidencia guardada en {incident_id}: {evidence['total_archivos']} archivo(s) cifrado(s) detectado(s)")
+    except Exception as e:
+        log(f"[!] Evidencia: {e!r}")
+    finally:
+        UI_EVENTS.put(("evidencia", incident_id))
 
 
 def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
@@ -800,7 +871,8 @@ def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
         HANDLED.add(key)          # reserva: evita suspender dos veces el mismo proceso
 
     state, info = suspend_pid(pid, evt_ts)
-    latency_ms = (time.time() - evt_ts) * 1000 if evt_ts else -1
+    suspended = time.time()
+    latency_ms = (suspended - evt_ts) * 1000 if evt_ts else -1
     if state == "protected":
         log(f"[-] PID {pid} no suspendido: protected ({info}) canario={canary}")
         return
@@ -832,8 +904,17 @@ def handle_threat(pid: int, canary: str, mask_str: str, evt_ts: float):
     with STATE_LOCK:
         HANDLED.update((p, pid_create_time(p)) for p in tree[1:])
 
-    UI_EVENTS.put(("amenaza", pid, info, [(p, pid_create_time(p)) for p in tree]))
-    DUMP_QUEUE.put((pid, tree, info))
+    identities, contained = [(p, pid_create_time(p)) for p in tree], time.time()
+    incident_id = ""
+    try:
+        incident_id = incidentes.create(BASE_DIR, pid=pid, programa=info, canario=canary, inicio=created or suspended,
+                                        evento=evt_ts, suspension=suspended, arbol=identities)
+    except (OSError, ValueError) as e:
+        log(f"[!] No se pudo guardar el incidente: {e!r}")
+    UI_EVENTS.put(("amenaza", pid, info, identities, incident_id))
+    DUMP_QUEUE.put((pid, tree, info, incident_id))
+    threading.Thread(target=collect_evidence, args=(incident_id, pid, info, created or suspended, contained),
+                     name="evidencia", daemon=True).start()
     notify(threat_message(pid, info, canary))
     if POPUP:       # en otro hilo: el aviso no debe demorar la siguiente deteccion
         threading.Thread(target=alert_user, args=(pid, info, canary), daemon=True).start()
@@ -909,8 +990,8 @@ def dump_process(pid: int) -> str:
 
 def dump_worker():
     while True:
-        root_pid, tree, path = DUMP_QUEUE.get()
-        keys = ""
+        root_pid, tree, path, incident_id = DUMP_QUEUE.get()
+        keys = dmp = ""
         try:
             if DUMP_ON_DETECT:
                 dmp = dump_process(root_pid)
@@ -929,6 +1010,14 @@ def dump_worker():
         except Exception as e:
             log(f"[!] dump_worker: {e!r}")
         finally:
+            result = {"analisis": time.time(), "volcado": dmp or "", "claves": keys}
+            try:
+                result["n_claves"] = len(restaurador.load_seeds(keys)) if keys else 0
+            except (OSError, ValueError):
+                pass
+            if AUTO_KILL:
+                result.update(terminado=time.time(), terminado_por="CanaryDefender")
+            update_incident(incident_id, **result)
             UI_EVENTS.put(("analizado", root_pid, keys))
             if DUMP_ON_DETECT:
                 notify(analysis_message(root_pid, keys))
@@ -1468,8 +1557,10 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     kill_btn.pack(side="right")
     use_btn = ttk.Button(row, text="Usar sus claves", state="disabled")
     use_btn.pack(side="right", padx=px(10))
-    frame, threat_table = table(guard, 5 if height >= px(740) else 3, (("hora", "Hora", 80, False), ("pid", "PID", 70, False),
-                                           ("programa", "Programa", 330, True), ("estado", "Estado", 230, False)))
+    report_btn = ttk.Button(row, text="Generar informe", state="disabled")
+    report_btn.pack(side="right")
+    frame, threat_table = table(guard, 5 if height >= px(740) else 3, (("hora", "Hora", 110, False), ("pid", "PID", 70, False),
+                                           ("programa", "Programa", 310, True), ("estado", "Estado", 220, False)))
     frame.pack(fill="x")
     ttk.Label(guard, text="Registro", style="Head.TLabel").pack(anchor="w", pady=(px(16), px(6)))
     frame, log_box = text_box(guard, 6)
@@ -1536,6 +1627,7 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
         item, t = selected_threat()
         kill_btn.configure(state="normal" if t and t["ready"] and t["tree"] else "disabled")
         use_btn.configure(state="normal" if t and t["keys"] else "disabled")
+        report_btn.configure(state="normal" if t and t["id"] and t["ready"] and t["evidence"] else "disabled")
 
     def on_kill():
         item, t = selected_threat()
@@ -1546,8 +1638,45 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
         done, total = terminate_tree(t["tree"]), len(t["tree"])
         if done == total:
             t["tree"] = []
+            update_incident(t["id"], terminado=time.time(), terminado_por="el operador")
         threat_table.set(item, "estado", "Terminado" if done == total else f"Terminados {done} de {total}")
         refresh_buttons()
+
+    def on_report():
+        incident_id = selected_threat()[1]["id"]
+        path = filedialog.asksaveasfilename(parent=root, title="Guardar informe", defaultextension=".pdf",
+                                            initialfile=f"Informe_{incident_id}.pdf", filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return
+        path = os.path.normpath(path)
+        report_btn.configure(state="disabled", text="Generando…")
+
+        def job():
+            try:
+                informe.build(incidentes.load(BASE_DIR, incident_id), path, PROJECT, AUTHOR)
+                UI_EVENTS.put(("informe", path, ""))
+            except Exception as e:
+                log(f"[!] Informe: {e!r}")
+                UI_EVENTS.put(("informe", path, getattr(e, "strerror", None) or str(e)))
+        threading.Thread(target=job, daemon=True).start()
+
+    def report_ready(path: str, error: str):
+        if error:
+            messagebox.showerror("Generar informe", f"No se pudo guardar el informe.\n\n{error}")
+        elif messagebox.askyesno("Generar informe", f"Informe guardado en:\n{path}\n\n¿Abrir la carpeta?"):
+            subprocess.Popen(f'explorer /select,"{path}"')
+
+    def load_history():
+        """Muestra los incidentes guardados. Un programa puede seguir suspendido de una sesion anterior."""
+        rows = []
+        for inc in incidentes.recent(BASE_DIR):
+            tree = [(p, c) for p, c in inc["arbol"] if c and pid_create_time(p) == c]
+            keys = inc.get("claves", "")
+            keys = keys if keys and os.path.isfile(keys) else ""
+            state = ("Terminado" if inc.get("terminado") else
+                     f"Suspendido, {'con' if keys else 'sin'} claves" if tree else "Ya no está abierto")
+            rows.append((inc["id"], inc["suspension"], inc["pid"], inc["programa"], state, tree, keys))
+        UI_EVENTS.put(("historial", rows))
 
     def on_use():
         key_var.set(selected_threat()[1]["keys"])
@@ -1556,6 +1685,7 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     toggle.configure(command=on_toggle)
     kill_btn.configure(command=on_kill)
     use_btn.configure(command=on_use)
+    report_btn.configure(command=on_report)
     alert_btn.configure(command=lambda: threading.Thread(target=test_alert, daemon=True).start())
     threat_table.bind("<<TreeviewSelect>>", refresh_buttons)
 
@@ -1664,10 +1794,24 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
                 return
             seed = restaurador.find_seed(seeds, folder, lambda *a: UI_EVENTS.put(("prueba", *a)))
             if seed:
+                for inc in incidents_with(seed):
+                    if not inc.get("clave_hora"):
+                        n = restaurador.load_seeds(inc["claves"]).index(seed) + 1
+                        update_incident(inc["id"], clave_hora=time.time(), clave_n=n)
                 UI_EVENTS.put(("correcta", seed, folder))
             else:
                 UI_EVENTS.put(("resultado", "Ninguna clave sirve para esta carpeta.", False))
         work(job, "Probando claves…")
+
+    def incidents_with(seed: str) -> list:
+        """El incidente mas reciente cuya memoria contenia esta clave (lista vacia si no hay)."""
+        for inc in incidentes.recent(BASE_DIR):
+            try:
+                if inc.get("claves") and seed in restaurador.load_seeds(inc["claves"]):
+                    return [inc]
+            except (OSError, ValueError):
+                continue
+        return []
 
     def on_restore():
         seed, folder = found["seed"], found["folder"]
@@ -1677,7 +1821,10 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
             return
 
         def job():
-            ok = restaurador.restore_directory(seed, folder)
+            def record(done, total):
+                for inc in incidents_with(seed) if done else []:
+                    incidentes.add_restore(BASE_DIR, inc["id"], folder, done, total)
+            ok = restaurador.restore_directory(seed, folder, on_done=record)
             UI_EVENTS.put(("resultado", "Archivos descifrados. Revisa el detalle." if ok
                            else "No se descifró ningún archivo.", ok))
         work(job, "Descifrando…")
@@ -1785,13 +1932,31 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
                 status.configure(text="No se pudo iniciar", fg=RED)
                 detail.configure(text="Revisa el motivo en el registro.")
         elif kind == "amenaza":
-            pid, path, tree = data
-            item = threat_table.insert("", 0, values=(datetime.now().strftime("%H:%M:%S"), pid, path,
+            pid, path, tree, incident_id = data
+            item = threat_table.insert("", 0, values=(datetime.now().strftime("%d-%m %H:%M:%S"), pid, path,
                                                       "Suspendido, analizando…"))
-            threats[item] = {"pid": pid, "tree": tree, "keys": "", "ready": False}
+            threats[item] = {"id": incident_id, "pid": pid, "tree": tree, "keys": "", "ready": False,
+                             "evidence": False}
             threat_table.selection_set(item)
             tabs.select(guard)
             show_window()
+        elif kind == "evidencia":
+            for t in threats.values():
+                if t["id"] == data[0]:
+                    t["evidence"] = True
+            refresh_buttons()
+        elif kind == "historial":
+            shown = {t["id"] for t in threats.values()}
+            for incident_id, ts, pid, path, state, tree, keys in data[0]:
+                if incident_id not in shown:
+                    item = threat_table.insert("", "end", values=(
+                        datetime.fromtimestamp(ts).strftime("%d-%m %H:%M:%S"), pid, path, state))
+                    threats[item] = {"id": incident_id, "pid": pid, "tree": tree, "keys": keys, "ready": True,
+                                     "evidence": True}
+        elif kind == "informe":
+            report_btn.configure(text="Generar informe")
+            refresh_buttons()
+            root.after_idle(report_ready, *data)
         elif kind == "analizado":
             for item, t in threats.items():
                 if t["pid"] == data[0] and not t["ready"]:
@@ -1838,7 +2003,11 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     def poll():
         try:
             for _ in range(300):        # por tandas, para que la ventana siga respondiendo
-                handle(*UI_EVENTS.get_nowait())
+                event = UI_EVENTS.get_nowait()
+                try:
+                    handle(*event)
+                except Exception as e:  # un aviso con error no debe detener los siguientes
+                    log(f"[!] Ventana, {event[0]}: {e!r}")
         except queue.Empty:
             pass
         if show_event and kernel32.WaitForSingleObject(show_event, 0) == 0:
@@ -1885,6 +2054,7 @@ def run_window(autostart: bool = False, hidden: bool = False, show_event=None):
     tray = TrayIcon()
     show_state("off")
     threading.Thread(target=startup_job, daemon=True).start()
+    threading.Thread(target=load_history, daemon=True).start()
     if autostart:
         on_toggle()
     poll()

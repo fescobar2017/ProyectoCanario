@@ -161,7 +161,8 @@ def find_seed(seeds: list, base_dir: str, on_result=None):
     return None
 
 
-def restore_directory(seed_hex: str, base_dir: str, force: bool = False) -> bool:
+def restore_directory(seed_hex: str, base_dir: str, force: bool = False, on_done=None) -> bool:
+    """on_done(restaurados, total) se llama al terminar, si la clave era valida."""
     aes_key = hashlib.sha256(bytes.fromhex(seed_hex)).digest()
     files = [os.path.join(root, fn) for root, _, names in os.walk(base_dir)
              for fn in names if fn.lower().endswith(".ecc")]
@@ -191,6 +192,8 @@ def restore_directory(seed_hex: str, base_dir: str, force: bool = False) -> bool
 
     count = sum(decrypt_ecc(aes_key, p) for p in files)
     print(f"\n[*] Proceso finalizado. Restaurados: {count} de {len(files)}")
+    if on_done:
+        on_done(count, len(files))
     return count > 0
 
 
