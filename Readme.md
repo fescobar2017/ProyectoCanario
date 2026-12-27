@@ -127,7 +127,7 @@ Elige la carpeta con los `.WNCRY` y haz clic en **Probar claves**. No hace falta
 2. Busca en los volcados guardados uno de los dos números primos que forman la clave privada. Puede tardar varios minutos.
 3. Si lo encuentra, reconstruye la clave privada y permite descifrar los archivos.
 
-**No siempre funciona.** Depende de que Windows no haya borrado esos números de la memoria, algo habitual en versiones recientes.
+**No siempre funciona.** Depende de que Windows no haya borrado esos números de la memoria, algo habitual en versiones recientes. En la prueba de laboratorio la clave no estaba en el volcado.
 
 ### Notificaciones
 
@@ -271,14 +271,25 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 
 ### En la máquina virtual
 
-| Familia | Contención del cifrado | Recuperación |
+Resultados preliminares, con una muestra de cada familia:
+
+| Resultado | TeslaCrypt | WannaCry |
 |---|---|---|
-| TeslaCrypt | Lograda | Lograda: se obtuvo la clave y se descifraron los archivos |
-| WannaCry | Lograda | No lograda con la versión v4.1.8. El descifrado experimental se agregó después y está pendiente de probar |
+| ¿Se detuvo el cifrado? | Sí | Sí |
+| ¿Quedaron archivos a salvo? | Por medir | Sí, quedaron carpetas intactas |
+| Archivos cifrados antes de detenerlo | Por medir | 105 |
+| ¿Se encontró la clave en memoria? | Sí | No |
+| ¿Se recuperaron los archivos cifrados? | Sí | No |
 
-En WannaCry se detuvo el cifrado. No se evaluó si también se detuvo su propagación por la red.
+**Qué muestran estos dos casos:**
 
- Las mediciones repetidas se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
+- **Se puede contener sin conocer la familia.** En ambos bastó con que el ransomware tocara un señuelo.
+- **Contener no asegura recuperar.** TeslaCrypt mantiene en memoria la clave que descifra. WannaCry no necesita su clave privada para cifrar, por lo que puede eliminarla antes de empezar.
+- **La detección no evita toda la pérdida.** Parte cuando se toca un señuelo, y antes de eso se alcanzan a cifrar archivos. Por eso el prototipo no reemplaza a los respaldos.
+
+En WannaCry no se evaluó si también se detuvo su propagación por la red.
+
+Las mediciones repetidas se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
 
 | Métrica | Cómo se mide | Resultado |
 |---|---|---|
@@ -316,7 +327,7 @@ Solo TeslaCrypt y WannaCry están probados. Los demás niveles son una **estimac
 |---|---|---|
 | Una misma clave para todos los archivos, visible en memoria como texto | **Lograda en laboratorio** | TeslaCrypt (`.ecc`) |
 | Una misma clave, guardada en memoria en formato binario | No disponible en esta versión | |
-| Una clave por archivo, protegida con una clave RSA creada en el equipo | Experimental: solo si los primos de esa clave siguen en memoria | WannaCry (`.WNCRY`) |
+| Una clave por archivo, protegida con una clave RSA creada en el equipo | Experimental: solo si los primos de esa clave siguen en memoria. **No se logró en la prueba** | WannaCry (`.WNCRY`) |
 | Una clave por archivo, protegida directamente con la clave pública del atacante | Poco probable | LockBit, Akira |
 
 **Detener no asegura encontrar la clave.** La clave privada del atacante nunca pasa por el equipo, y el volcado podría contener, a lo más, las claves de los archivos que se estaban cifrando. Además, el prototipo solo restaura los formatos `.ecc` y `.WNCRY`. En los demás casos, su aporte es **limitar el daño**: lo que no alcanzó a cifrarse se conserva, y el resto se recupera desde un respaldo.
