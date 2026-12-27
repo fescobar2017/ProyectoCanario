@@ -323,7 +323,3 @@ Los resultados se publican en la sección [Pruebas](#pruebas) a medida que se co
 - Los procesos de Windows ubicados en rutas confiables no se suspenden, aunque hayan sido manipulados.
 - Los usuarios creados después de iniciar el agente no tienen señuelos hasta que se reinicie.
 - La protección funciona solo con la sesión iniciada y mientras el programa esté abierto o junto al reloj. El repositorio no incluye una versión como servicio de Windows ni un instalador.
-
-## Seguridad de las evidencias
-
-Los volcados y las claves candidatas pueden contener información sensible. No los subas al repositorio.
