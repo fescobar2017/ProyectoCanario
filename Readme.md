@@ -20,6 +20,26 @@ El proceso se suspende en vez de terminarse porque, al terminarlo, se pierde su 
 
 > **Detener no siempre significa recuperar.** La restauración solo es posible si el ransomware usa **una misma clave para todos los archivos** y esa clave aparece en el volcado. Si usa una clave distinta por archivo, como hacen muchas familias actuales, CanaryDefender **solo lo detiene**: evita que siga cifrando, pero no restaura lo que ya cifró. En ese caso se necesita un respaldo.
 
+## Vista de la aplicación
+
+*Las capturas y el informe de esta sección usan datos simulados.*
+
+**Protección:** estado, programas detenidos y registro.
+
+![Pestaña Protección con un programa suspendido](docs/captura_proteccion.png)
+
+**Descifrar archivos:** prueba cada clave y muestra cuál sirve antes de escribir nada.
+
+![Pestaña Descifrar archivos con una clave correcta](docs/captura_descifrado.png)
+
+**Notificaciones:** aviso por Google Chat o Discord.
+
+![Pestaña Notificaciones](docs/captura_notificaciones.png)
+
+**Informe del incidente:** PDF que genera la aplicación. [Ver el ejemplo completo](docs/informe_ejemplo.pdf).
+
+[![Primeras páginas del informe de ejemplo](docs/informe_ejemplo.png)](docs/informe_ejemplo.pdf)
+
 ## Planificación
 
 ![Carta Gantt de CanaryDefender](Carta_Gantt_CanaryDefender.png)
@@ -39,6 +59,7 @@ Ver el [detalle de fechas y la evolución del proyecto](CARTA_GANTT.md).
 | `test_windows.py` | Pruebas automáticas | |
 | `.github/workflows/build.yml` | Compilación, pruebas y publicación en GitHub Actions | |
 | `CARTA_GANTT.md` | Planificación y evolución del proyecto | |
+| `docs/` | Capturas e informe de ejemplo | |
 
 ## Requisitos
 
@@ -154,11 +175,98 @@ Se cambia al inicio de `proyecto_canario.py`:
 | `USER_CANARIES` | `True` | Coloca señuelos en las carpetas de cada usuario |
 | `POPUP` | `True` | Muestra la alerta en pantalla |
 
-## Compilación y pruebas automáticas
+## Compilación y publicación con GitHub Actions
 
-GitHub Actions compila `CanaryDefender.exe` en Windows cada vez que cambia un `.py`. Los cambios en `main` se publican como un Release nuevo si pasan todas las pruebas. Antes de publicarlo comprueba que el restaurador rechace una clave incorrecta, recupere el documento con la correcta y no sobrescriba archivos. También comprueba que el código del agente cargue y que `CanaryDefender.exe` descifre por sí solo.
+El archivo [`.github/workflows/build.yml`](.github/workflows/build.yml) compila, prueba y publica el programa sin pasos manuales. Si una etapa falla, no se publica nada y la versión anterior sigue disponible.
+
+```mermaid
+flowchart TD
+    A["Cambio en un .py o en build.yml"] --> B
+    M["Botón Run workflow"] --> B
+    subgraph build["Trabajo build, en Windows"]
+        B["Instalar Python 3.12, PyInstaller y cryptography"] --> C["Compilar CanaryDefender.exe"]
+        C --> D{"¿Pasan las pruebas?"}
+        D -->|Sí| E["Calcular SHA-256 y guardar el artifact"]
+    end
+    D -->|No| X["Se detiene: no se publica"]
+    E --> F{"¿Rama principal o tag v*?"}
+    F -->|No| Y["Queda solo el artifact"]
+    F -->|Sí| G
+    subgraph release["Trabajo release, en Ubuntu"]
+        G["Descargar el artifact"] --> H["Definir la versión"]
+        H --> I["Publicar el Release"]
+    end
+```
+
+### Cuándo se ejecuta
+
+| Acción | Compila y prueba | Publica un Release |
+|---|---|---|
+| Push a `main` que cambia un `.py` o `build.yml` | Sí | Sí |
+| Push a `main` que cambia solo documentación o imágenes | No | No |
+| Push a otra rama que cambia un `.py` o `build.yml` | Sí | No |
+| Botón **Run workflow** en `main` | Sí | Sí |
+| Tag que empieza con `v`, por ejemplo `v5.0` | Sí | Sí, con ese nombre |
+
+### Cómo se numeran las versiones
+
+Las versiones automáticas usan `VERSION_BASE` y el número de ejecución de GitHub Actions. Por ejemplo, `v4.1.8` es la ejecución 8 con la base `v4.1`. Si una ejecución falla, su número no se publica, por lo que puede haber saltos.
+
+Para pasar a otra serie, se cambia `VERSION_BASE` en `build.yml`. También se puede publicar una versión con nombre propio:
+
+```bash
+git tag v5.0
+git push origin v5.0
+```
+
+### Qué contiene cada Release
+
+| Archivo | Contenido |
+|---|---|
+| `CanaryDefender.exe` | Programa completo |
+| `SHA256SUMS.txt` | Hash del ejecutable |
+| `Source code` | Código fuente de esa versión. Lo agrega GitHub |
+
+Para comprobar la descarga, compara este resultado con `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\CanaryDefender.exe -Algorithm SHA256
+```
+
+### Permisos
+
+El trabajo que compila solo puede leer el repositorio. El permiso de escritura se da únicamente al que publica, con el token temporal que GitHub crea para cada ejecución. No se guardan contraseñas ni claves en el repositorio.
+
+## Pruebas
+
+### Automáticas
+
+Se ejecutan en Windows con cada versión. El código está en `test_windows.py` y los resultados, en [Actions](https://github.com/fescobar2017/ProyectoCanario/actions).
+
+| Prueba | Qué comprueba |
+|---|---|
+| Restaurador | Rechaza una clave incorrecta, recupera el documento con la correcta y no sobrescribe archivos |
+| Ejecutable | `CanaryDefender.exe` descifra por sí solo |
+| Agente | Carga las funciones de Windows, asocia las unidades y lee la hora de creación de un proceso |
+| Ventana | Se construye y se cierra sin errores |
+| Segundo plano | Crea el icono junto al reloj, evita abrir el programa dos veces y crea y borra la tarea de inicio |
+| Notificaciones | Acepta solo enlaces de Google Chat y Discord. No envía mensajes |
+| Evidencia | Lee el origen de descarga, el hash, la firma, el usuario y el proceso padre. Busca los archivos cifrados en el USN Journal, si está disponible |
+| Informe | Genera el PDF de un incidente de prueba |
 
 La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se validan en la máquina virtual.
+
+### En la máquina virtual
+
+Los resultados se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
+
+| Métrica | Cómo se mide | Resultado |
+|---|---|---|
+| Tiempo de contención | Desde que se toca el señuelo hasta suspender el proceso | Pendiente |
+| Archivos afectados | Archivos cifrados antes de la suspensión | Pendiente |
+| Captura de evidencias | Volcados obtenidos y claves encontradas | Pendiente |
+| Recuperación | Archivos restaurados sobre archivos cifrados | Pendiente |
+| Falsos positivos | Programas legítimos suspendidos durante el uso normal | Pendiente |
 
 ## Limitaciones
 
