@@ -258,15 +258,59 @@ La detección, la suspensión, el volcado y la alerta **no** se prueban ahí: se
 
 ### En la máquina virtual
 
-Los resultados se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
+Con una muestra de TeslaCrypt se completó el ciclo: detección, suspensión, obtención de la clave y descifrado. Las mediciones repetidas se completarán durante la validación, según la [carta Gantt](CARTA_GANTT.md).
 
 | Métrica | Cómo se mide | Resultado |
 |---|---|---|
+| Tasa de contención | Ataques detenidos sobre ataques ejecutados | Pendiente |
 | Tiempo de contención | Desde que se toca el señuelo hasta suspender el proceso | Pendiente |
 | Archivos afectados | Archivos cifrados antes de la suspensión | Pendiente |
 | Captura de evidencias | Volcados obtenidos y claves encontradas | Pendiente |
 | Recuperación | Archivos restaurados sobre archivos cifrados | Pendiente |
 | Falsos positivos | Programas legítimos suspendidos durante el uso normal | Pendiente |
+
+## Qué tipos de ransomware detiene y con qué efectividad
+
+CanaryDefender no reconoce familias: reacciona cuando un programa modifica o borra un archivo señuelo. Por eso su efectividad depende de **cómo ataca** el ransomware, no de su nombre.
+
+### Contención por tipo de ataque
+
+| Tipo de ataque | Efectividad esperada | Por qué |
+|---|---|---|
+| Cifra los archivos recorriendo carpetas | **Alta** | Tarde o temprano toca un señuelo. **Probado con TeslaCrypt** |
+| Borra o sobrescribe archivos (*wiper*) | **Alta** | Borrar o modificar un señuelo también lo activa |
+| Usa PowerShell o scripts para cifrar | **Alta** | Se suspende el proceso que modifica el señuelo, aunque el programa sea legítimo |
+| Cifra muy rápido, con varios hilos o solo una parte de cada archivo | **Media** | Lo detecta igual, pero puede cifrar más archivos antes |
+| Evita los señuelos o cifra solo ciertas carpetas | **Baja** | Si no toca un señuelo, no hay detección |
+| Se oculta en un proceso de Windows de confianza | **Baja** | Esos procesos no se suspenden, para no dañar el sistema |
+| Cifra desde otro equipo por una carpeta compartida | **Baja** | El proceso atacante no está en este equipo |
+| Cifra el disco completo o el arranque | **Ninguna** | No modifica los archivos uno por uno |
+| Solo bloquea la pantalla | **Ninguna** | No toca archivos |
+| Roba información sin cifrar | **Ninguna** | Con la configuración inicial, leer un señuelo no activa la detección |
+
+Solo el caso de TeslaCrypt está probado. Los demás niveles son una **estimación según el diseño** del prototipo, no resultados medidos.
+
+### Recuperación según el tipo de clave
+
+| Manejo de la clave | Posibilidad de recuperar | Ejemplos |
+|---|---|---|
+| Una misma clave para todos los archivos, visible en memoria como texto | **Lograda en laboratorio** | TeslaCrypt (`.ecc`) |
+| Una misma clave, guardada en memoria en formato binario | No disponible en esta versión | |
+| Una clave por archivo, protegida con la clave pública del atacante | Poco probable | WannaCry, LockBit, Akira |
+
+**Detener no asegura encontrar la clave.** La clave privada del atacante nunca pasa por el equipo, y el volcado podría contener, a lo más, las claves de los archivos que se estaban cifrando. Además, el prototipo solo restaura el formato `.ecc`. En los demás casos, su aporte es **limitar el daño**: lo que no alcanzó a cifrarse se conserva, y el resto se recupera desde un respaldo.
+
+### Cómo se mide la efectividad
+
+| Indicador | Cálculo |
+|---|---|
+| Tasa de contención | Ataques detenidos ÷ ataques ejecutados × 100 |
+| Archivos protegidos | (Archivos totales − archivos cifrados) ÷ archivos totales × 100 |
+| Tiempo de contención | Hora de suspensión − hora en que se tocó el señuelo |
+| Tasa de recuperación | Archivos restaurados ÷ archivos cifrados × 100 |
+| Falsos positivos | Programas legítimos suspendidos durante el uso normal |
+
+Los resultados se publican en la sección [Pruebas](#pruebas) a medida que se completan.
 
 ## Limitaciones
 
